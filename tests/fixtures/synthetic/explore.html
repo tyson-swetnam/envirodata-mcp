@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<!-- "synthetic": true  Hand-written fake /explore/ page for unit tests. Not site content. -->
+<html><head><title>Synthetic explore</title><link rel="stylesheet" href="/static/css/main.css?v=1700000001"></head>
+<body>
+<div class="layer-tree">
+  <div class="layer-group" data-group-id="11">
+    <div class="layer-group-header"><span>Environmental Quality</span></div>
+    <div class="layer-group" data-group-id="82">
+      <div class="layer-group-header"><span>Synthetic Air</span></div>
+      <input type="checkbox" class="data-layer-checkbox" data-layer-id="17" data-layer-name="syn_air_sites"
+        data-layer-display-name="Synthetic Air Sites" data-layer-url="/ogc/wms/syn_air_sites"
+        data-layer-type="ogc_wms" data-layer-starting-opacity="1"
+        data-layer-style='{"geometry_type":"point","type":"categorized","attribute":"kind","opacity":100,"categories":[{"value":"A","label":"Kind A","symbol":{"type":"simple","fill_color":[255,0,0,255],"stroke":{"color":[0,0,0,255],"width":1}}},{"value":"B","label":"Kind B","symbol":{"type":"picture","imageData":"iVBORw0KGgoSYNTHETIC","size":10}}]}'>
+      <button class="menu-item" data-action="description" data-layer-id="17"
+        data-description="&lt;p&gt;Fake sites. Large Natural Areas &lt; 10,000 ha are included. Values &amp;lt;5 are flagged.&lt;script&gt;alert(1)&lt;/script&gt; Source: &lt;a href=&quot;https://example.invalid/air&quot;&gt;Example EPA page&lt;/a&gt; and https://www.env.nm.gov.example.invalid/x.&lt;/p&gt;"></button>
+      <input type="checkbox" class="data-layer-checkbox" data-layer-id="332" data-layer-name="syn_airnow"
+        data-layer-display-name="Synthetic AirNow" data-layer-url="/ogc/wms/syn_airnow"
+        data-layer-type="ogc_wms" data-layer-starting-opacity="0.75">
+      <button class="menu-item" data-action="description" data-layer-id="332" data-description="Hourly fake monitor data"></button>
+    </div>
+  </div>
+  <div class="layer-group" data-group-id="35">
+    <div class="layer-group-header"><span>Reference</span></div>
+    <input type="checkbox" class="data-layer-checkbox" data-layer-id="281" data-layer-name="syn_huc_basins"
+      data-layer-display-name="Synthetic HUC Basins" data-layer-url="/ogc/wms/syn_huc_basins"
+      data-layer-type="ogc_wms" data-layer-starting-opacity="0.65"
+      data-layer-style='{"geometry_type":"polygon","type":"graduated","attribute":"acres","attribute_alias":"Acres","ranges":[{"min":0,"max":10,"label":"Small","symbol":{"type":"simple","fill_color":[10,20,30,128],"stroke":{"color":[1,2,3,255],"width":1}}},{"min":10,"max":100,"label":"Large","symbol":{"type":"simple","fill_color":[40,50,60,255]}}]}'>
+    <button class="menu-item" data-action="description" data-layer-id="281" data-description="&lt;b&gt;Fake basins&lt;/b&gt; from https://example.invalid/usgs-wbd"></button>
+    <input type="checkbox" class="data-layer-checkbox" data-layer-id="29" data-layer-name="dairies_dairies"
+      data-layer-display-name="Synthetic Dairies" data-layer-url="/ogc/wms/dairies_dairies"
+      data-layer-type="ogc_wms" data-layer-starting-opacity="1"
+      data-layer-style='{"geometry_type":"line","type":"simple","opacity":100,"symbol":{"type":"line","color":[0,0,255,255],"width":2}}'>
+    <button class="menu-item" data-action="description" data-layer-id="29" data-description="Fake lines, no links."></button>
+  </div>
+</div>
+</body></html>

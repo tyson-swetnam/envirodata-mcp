@@ -1,0 +1,13 @@
+{
+  "synthetic": true,
+  "layers": [
+    {"name": "syn_air_sites", "geometry": {"geom_column": "geometry", "srid": 4326, "geom_type": "POINT", "unique_column": "edb_id"},
+     "services": {"wms": {"url": "http://envirodata-nm.unm.edu/ogc/wms/syn_air_sites", "has_custom_style": false}}},
+    {"name": "syn_airnow", "geometry": {"geom_column": "geometry", "srid": 4326, "geom_type": "POINT", "unique_column": "edb_id"}},
+    {"name": "syn_huc_basins", "geometry": {"geom_column": "geometry", "srid": 4326, "geom_type": "GEOMETRY", "unique_column": "edb_id"}},
+    {"name": "dairies_dairies", "geometry": {"geom_column": "geometry", "srid": 4326, "geom_type": "MULTILINESTRING", "unique_column": "edb_id"}},
+    {"name": "syn_hidden_mines", "geometry": {"geom_column": "geom", "srid": 4326, "geom_type": "POINT", "unique_column": "id"}},
+    {"name": "harvested_layers", "geometry": null},
+    {"name": "pointtest", "geometry": {"geom_column": "geom", "srid": 4326, "geom_type": "POINT", "unique_column": "id"}}
+  ]
+}
