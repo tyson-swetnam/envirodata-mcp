@@ -1,0 +1,36 @@
+# Secrets and session material
+.env
+*.env
+!.env.example
+cookies*.txt
+*.cookiejar
+
+# Site content written by NHNM (regenerate with scripts/build_catalog.py)
+docs/catalog/layers.json
+
+# Captures and recorded fixtures (may contain site data or PII)
+tests/fixtures/recorded/
+captures/
+scratchpad/
+log.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
