@@ -13,7 +13,8 @@ Trust rules (design §2.2):
   environment; testing mode never loads credentials.
 
 When credentials are configured and testing mode is off, the authenticated read-only tools
-(M2) are registered and the session manager logs in lazily on the first account call.
+(M2) are registered and the session manager logs in lazily on the first account call. With
+``ENVIRODATA_ENABLE_WRITES=1`` as well, the tier-A write tools are registered (M3).
 """
 
 from __future__ import annotations
@@ -181,9 +182,9 @@ class Settings:
     def tiers(self) -> dict[str, bool]:
         """Which tool tiers the configuration asks for.
 
-        ``account`` registers the authenticated read-only tools (M2). ``writes`` reflects the flag
-        (it needs credentials too), but no write tool is implemented in M2, so nothing is
-        registered for it and the allowlist's write rows stay off.
+        ``account`` registers the authenticated read-only tools (M2). ``writes`` registers the
+        tier-A write tools and enables the allowlist's write rows (M3): it needs the flag **and** an
+        account (testing mode off), design §2.5 Gate 1.
         """
         account = self.has_credentials and not self.testing
         return {
@@ -343,9 +344,14 @@ def startup_report(settings: Settings) -> str:
         + ("on: credentials configured; account tools on" if tiers["account"]
            else "off (testing mode)" if settings.testing else "off (no credentials)")
         + f" (credentials: {settings.credentials_source or 'none'})",
-        f"  tier writes: off (write tools are not implemented in M2; "
-        f"ENVIRODATA_ENABLE_WRITES={'1' if settings.enable_writes else '0'}, "
+        "  tier writes: "
+        + ("on: tier-A write tools registered" if tiers["writes"]
+           else "off: needs an account" if settings.enable_writes else "off")
+        + f" (ENVIRODATA_ENABLE_WRITES={'1' if settings.enable_writes else '0'}, "
         f"{src.get('ENVIRODATA_ENABLE_WRITES', 'default')})",
+        f"  write options: delete any saved map {'on' if settings.allow_delete_any_saved_map else 'off'} "
+        f"({src.get('ENVIRODATA_ALLOW_DELETE_ANY_SAVED_MAP', 'default')}); "
+        f"audit log {'on' if settings.audit_log is not None else 'off'}",
         f"  tier project writes: not shipped in v1 ({src.get('ENVIRODATA_ENABLE_PROJECT_WRITES', 'default')})",
         f"  hidden tables: {'on' if settings.enable_hidden_tables else 'off'} "
         f"({src.get('ENVIRODATA_ENABLE_HIDDEN_TABLES', 'default')})",

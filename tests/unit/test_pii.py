@@ -99,3 +99,52 @@ async def test_public_attribute_rows_are_not_scrubbed(state, router):
     row = {"id": 1, "email": "facility@example.invalid", "owner": "Synthetic Owner LLC", "address": "1 Fake St"}
     router.get(f"{ORIGIN}/ogc/layers").mock(return_value=httpx.Response(200, json={"rows": [row]}))
     assert await state.client.get_json("/ogc/layers") == {"rows": [row]}
+
+
+# ---- M3: *_username keys (eval-auth §10: report templates carry creator_username) ----------------------------
+TEMPLATE_ITEM = {"id": 11, "name": "Synthetic draft", "description": "", "status": "draft", "created_by": 42,
+                 "created_at": "2026-12-03T17:01:02.123456+00:00", "updated_at": "2026-12-03T17:01:02.123456+00:00",
+                 "creator_username": "test-user", "section_count": 0}
+
+
+def test_creator_username_of_the_current_user_becomes_you():
+    s = PiiScrubber()
+    s.set_current_user(42, ["test-user"])
+    out = s.scrub([TEMPLATE_ITEM])
+    assert out == [{**TEMPLATE_ITEM, "created_by": "you", "creator_username": "you"}]
+    assert "test-user" not in repr(out)
+
+
+def test_creator_username_of_another_user_shares_the_created_by_placeholder():
+    s = PiiScrubber()
+    s.set_current_user(42, ["test-user"])
+    other = {**TEMPLATE_ITEM, "created_by": 77, "creator_username": "other-user"}
+    out = s.scrub(other)
+    assert out["created_by"] == out["creator_username"] == "[user-1]"
+    # The same person seen later by id only, or by name only, keeps the placeholder.
+    assert s.scrub({"created_by": 77}) == {"created_by": "[user-1]"}
+    assert s.scrub({"owner": "Other-User"}) == {"owner": "[user-1]"}
+    assert "other-user" not in repr(out)
+
+
+def test_username_key_variants_are_identity_keys():
+    s = PiiScrubber(salt=b"fixed")
+    data = {"owner_username": "alice", "username_display": "bob", "uploader_user_name": "carol",
+            "user_name": "dave", "Creator_UserName": "erin", "updated_by": "frank", "creator": "gina",
+            "username_count": 3, "has_username": True}
+    out = s.scrub(data)
+    for key in ("owner_username", "username_display", "uploader_user_name", "user_name", "Creator_UserName",
+                "updated_by", "creator"):
+        assert out[key].startswith("[user-"), key
+    assert out["username_count"].startswith("[user-")  # any *_username / username_* value is replaced
+    assert out["has_username"] is True  # booleans are not identities
+    for name in ("alice", "bob", "carol", "dave", "erin", "frank", "gina"):
+        assert name not in repr(out)
+
+
+def test_linked_identity_needs_an_id_and_a_name():
+    s = PiiScrubber(salt=b"fixed")
+    # Without an id next to it, creator_username is replaced on its own.
+    assert s.scrub({"creator_username": "solo"}) == {"creator_username": "[user-1]"}
+    out = s.scrub({"created_by": None, "creator_username": "solo"})
+    assert out == {"created_by": None, "creator_username": "[user-1]"}

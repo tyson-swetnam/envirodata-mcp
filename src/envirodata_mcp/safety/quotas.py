@@ -157,3 +157,95 @@ def _parse(raw: bytes) -> list[float]:
         return [float(t) for t in data.get("saves", []) if isinstance(t, int | float)]
     except (ValueError, AttributeError, TypeError):
         return []
+
+
+# ---------------------------------------------------------------------------------------------
+# Report jobs (design §2.5 "Local quotas", §7.1, §10.1): at most 1 running and 5 started per
+# rolling hour, per process (as the design says; report jobs are tied to the process anyway,
+# because get_report_job only follows jobs this process created).
+# ---------------------------------------------------------------------------------------------
+REPORT_RUNNING_LIMIT = 1
+REPORT_HOURLY_LIMIT = 5
+# A job is treated as running locally until it is finished, or at most until the 15-minute polling
+# ceiling from its creation has passed (design §10.3), so a job whose outcome is unknown cannot
+# block report generation for the rest of the process.
+REPORT_JOB_CEILING_S = 900.0
+REPORT_RUNNING_HINT = "wait for the running report job to finish (follow it with get_report_job), then try again"
+REPORT_HOURLY_HINT = "wait and try again later; at most 5 report jobs can be started per hour"
+
+
+class ReportJobQuota:
+    """Per-process quota for server report jobs.
+
+    - :meth:`check` raises ``local_quota_exceeded`` without recording anything (previews).
+    - :meth:`start` records one job start, just before the generate request is sent, and returns a
+      slot id. Every attempt that sends the request counts toward the hourly limit, whatever its
+      outcome (the site may have started the job).
+    - :meth:`finish` frees the running slot (the job is done or failed, or the request was refused
+      before the site acted). Running slots also expire after ``REPORT_JOB_CEILING_S``.
+    """
+
+    def __init__(
+        self,
+        *,
+        running_limit: int = REPORT_RUNNING_LIMIT,
+        hourly_limit: int = REPORT_HOURLY_LIMIT,
+        window_s: float = WINDOW_S,
+        ceiling_s: float = REPORT_JOB_CEILING_S,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.running_limit = running_limit
+        self.hourly_limit = hourly_limit
+        self.window_s = window_s
+        self.ceiling_s = ceiling_s
+        self._clock = clock
+        self._starts: list[float] = []
+        self._running: dict[int, float] = {}
+        self._next_slot = 1
+
+    def _prune(self, now: float) -> None:
+        self._starts = [t for t in self._starts if now - self.window_s < t <= now]
+        self._running = {k: t for k, t in self._running.items() if now - t < self.ceiling_s}
+
+    @property
+    def running(self) -> int:
+        self._prune(self._clock())
+        return len(self._running)
+
+    def check(self) -> None:
+        """Raise ``local_quota_exceeded`` if a new job could not start now (nothing is recorded)."""
+        now = self._clock()
+        self._prune(now)
+        if len(self._running) >= self.running_limit:
+            oldest = min(self._running.values())
+            raise EnviroDataError(
+                "local_quota_exceeded",
+                f"at most {self.running_limit} report job can run at a time from this server process",
+                hint=REPORT_RUNNING_HINT,
+                details={"limit": self.running_limit, "kind": "running",
+                         "retry_after_s": max(1, math.ceil(oldest + self.ceiling_s - now))},
+            )
+        if len(self._starts) >= self.hourly_limit:
+            first = self._starts[0] if self._starts else now
+            raise EnviroDataError(
+                "local_quota_exceeded",
+                f"at most {self.hourly_limit} report jobs can be started per hour from this server process",
+                hint=REPORT_HOURLY_HINT,
+                details={"limit": self.hourly_limit, "kind": "hourly", "window_s": int(self.window_s),
+                         "retry_after_s": max(1, math.ceil(first + self.window_s - now))},
+            )
+
+    def start(self) -> int:
+        """Record a job start now (or raise ``local_quota_exceeded``); returns the running slot."""
+        self.check()
+        now = self._clock()
+        self._starts.append(now)
+        slot = self._next_slot
+        self._next_slot += 1
+        self._running[slot] = now
+        return slot
+
+    def finish(self, slot: int | None) -> None:
+        """Free a running slot (unknown or already freed slots are ignored)."""
+        if slot is not None:
+            self._running.pop(slot, None)

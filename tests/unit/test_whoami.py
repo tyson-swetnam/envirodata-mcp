@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import httpx
 import pytest
@@ -124,13 +125,32 @@ async def test_whoami_check_reports_failed_login(auth_settings, router):
     assert out["checked"] is False  # disabled: no further login attempt
 
 
-async def test_whoami_reports_flags_and_writes_not_shipped(env, router):
+async def test_whoami_reports_flags_and_writes_tier(env, router):
     s = load_settings({**env, "ENVIRODATA_USERNAME": FAKE_USER, "ENVIRODATA_PASSWORD": FAKE_PASS,
                        "ENVIRODATA_ENABLE_WRITES": "1", "ENVIRODATA_ENABLE_HIDDEN_TABLES": "1"})
     out = await _whoami(build_server(s, state=build_state(s, throttle=NullThrottle())))
-    assert out["tiers"]["writes"] is False and out["hidden_tables_enabled"] is True
+    # M3: the flag plus an account registers the tier-A write tools.
+    assert out["tiers"]["writes"] is True and out["tiers"]["project_writes"] is False
+    assert out["hidden_tables_enabled"] is True
     assert out["flag_sources"]["ENVIRODATA_ENABLE_WRITES"] == "process env"
-    assert any("ENVIRODATA_ENABLE_WRITES is set" in n for n in out["notes"])
+    assert any("Write tools are enabled" in n for n in out["notes"])
+    assert out["advice"] == ADVICE
+
+
+async def test_whoami_writes_flag_without_account_is_off(env, router):
+    s = load_settings({**env, "ENVIRODATA_ENABLE_WRITES": "1"})
+    out = await _whoami(build_server(s, state=build_state(s, throttle=NullThrottle())))
+    assert out["tiers"] == {"account": False, "writes": False, "project_writes": False}
+    assert any("need an EnviroData-NM account" in n for n in out["notes"])
+    t = load_settings({**env, "ENVIRODATA_TESTING": "1", "ENVIRODATA_ENABLE_WRITES": "1"})
+    out = await _whoami(build_server(t, state=build_state(t, throttle=NullThrottle())))
+    assert out["tiers"]["writes"] is False
+
+
+async def test_whoami_writes_off_without_flag(auth_settings, router):
+    out = await _whoami(build_server(auth_settings, state=build_state(auth_settings, throttle=NullThrottle())))
+    assert out["tiers"]["writes"] is False
+    assert not any("rite tools" in n or "ENVIRODATA_ENABLE_WRITES" in n for n in out["notes"])
 
 
 async def test_whoami_env_file_source_has_no_path(tmp_path, env, router):
@@ -162,9 +182,18 @@ def test_startup_report_account_and_writes_lines(env):
                        "ENVIRODATA_ENABLE_WRITES": "1"})
     rep = startup_report(s)
     assert "tier account: on: credentials configured; account tools on (credentials: process env)" in rep
-    assert "tier writes: off (write tools are not implemented in M2; ENVIRODATA_ENABLE_WRITES=1, process env)" in rep
+    assert "tier writes: on: tier-A write tools registered (ENVIRODATA_ENABLE_WRITES=1, process env)" in rep
     assert FAKE_USER not in rep and FAKE_PASS not in rep
     off = startup_report(load_settings(env))
     assert "tier account: off (no credentials) (credentials: none)" in off
+    assert "tier writes: off (ENVIRODATA_ENABLE_WRITES=0, default)" in off
+    assert "write options: delete any saved map off (default); audit log off" in off
+    audit = str(Path(env["HOME"]) / "audit.jsonl")
+    opts = startup_report(load_settings({**env, "ENVIRODATA_ALLOW_DELETE_ANY_SAVED_MAP": "1",
+                                         "ENVIRODATA_AUDIT_LOG": audit}))
+    assert "write options: delete any saved map on (process env); audit log on" in opts
+    assert audit not in opts  # the path is not printed
+    no_account = startup_report(load_settings({**env, "ENVIRODATA_ENABLE_WRITES": "1"}))
+    assert "tier writes: off: needs an account (ENVIRODATA_ENABLE_WRITES=1, process env)" in no_account
     testing = startup_report(load_settings({**env, "ENVIRODATA_TESTING": "1"}))
     assert "tier account: off (testing mode)" in testing

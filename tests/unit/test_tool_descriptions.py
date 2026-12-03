@@ -101,3 +101,65 @@ async def test_annotations_download_layer_is_not_read_only(settings):
     for name in PUBLIC_TOOL_NAMES:
         if name != "download_layer":
             assert tools[name].annotations.read_only_hint is True, name
+
+
+# ---- M3 tier-A write tools (design §9.3) -----------------------------------------------------------------
+WRITE_TOOLS = ("generate_report", "get_report_job", "save_map_view", "delete_saved_map", "update_project_metadata")
+CONFIRMING = ("generate_report", "save_map_view", "delete_saved_map", "update_project_metadata")
+
+
+@pytest.mark.parametrize("name", WRITE_TOOLS)
+def test_write_tool_spec_text_is_verbatim(name):
+    from envirodata_mcp.server import PREVIEW_SENTENCE, WRITE_TOOL_NAMES
+
+    assert set(WRITE_TOOLS) == set(WRITE_TOOL_NAMES)
+    spec = _spec_descriptions()[name].replace("[preview sentence]", PREVIEW_SENTENCE)
+    assert SPEC_DESC[name] == spec
+    assert DESC[name] == spec + " " + EXTRA_NOTES[name]
+    # §9.3: every confirming tool's description is self-contained and includes the preview sentence.
+    assert (PREVIEW_SENTENCE in DESC[name]) == (name in CONFIRMING)
+
+
+def test_preview_sentence_matches_the_design():
+    from envirodata_mcp.server import PREVIEW_SENTENCE
+
+    doc = DESIGN.read_text(encoding="utf-8")
+    assert f'*"{PREVIEW_SENTENCE}"*' in doc
+
+
+def test_experimental_tools_say_so():
+    for name in ("generate_report", "get_report_job", "update_project_metadata"):
+        assert "Experimental" in EXTRA_NOTES[name], name
+
+
+async def test_write_tools_expose_pinned_descriptions_and_annotations(env, router):
+    from envirodata_mcp.client.throttle import NullThrottle
+    from envirodata_mcp.config import load_settings
+    from envirodata_mcp.server import build_state
+
+    s = load_settings({**env, "ENVIRODATA_USERNAME": "fake-user", "ENVIRODATA_PASSWORD": "fake-pass",
+                       "ENVIRODATA_ENABLE_WRITES": "1"})
+    server = build_server(s, state=build_state(s, throttle=NullThrottle()))
+    async with Client(server) as c:
+        tools = {t.name: t for t in (await c.list_tools()).tools}
+    assert {n: tools[n].description for n in WRITE_TOOLS} == {n: DESC[n] for n in WRITE_TOOLS}
+    for name in WRITE_TOOLS:
+        a = tools[name].annotations
+        assert a.read_only_hint is False and a.open_world_hint is True, name
+        props = tools[name].input_schema["properties"]
+        assert ("confirm" in props and "confirmation_token" in props) == (name in CONFIRMING), name
+    d = tools["delete_saved_map"].annotations
+    assert d.destructive_hint is True and d.idempotent_hint is True
+    # §2.5: destructiveHint=true on irreversible tools; generate_report's job cannot be deleted (§7.1).
+    g = tools["generate_report"].annotations
+    assert g.destructive_hint is True and g.idempotent_hint is False
+    for name in ("save_map_view", "update_project_metadata", "get_report_job"):
+        a = tools[name].annotations
+        assert a.idempotent_hint is False and a.destructive_hint is False, name
+    # §9.3 inputs.
+    gr = tools["generate_report"].input_schema["properties"]
+    assert gr["wait_s"]["default"] == 300 and gr["wait_s"]["maximum"] == 900 and gr["download"]["default"] is True
+    assert tools["get_report_job"].input_schema["properties"]["wait_s"]["default"] == 0
+    sm = tools["save_map_view"].input_schema["properties"]
+    assert sm["basemap"]["enum"] == ["topo", "satellite", "terrain", "streets", "lightgray", "natgeo", "osm"]
+    assert sm["basemap"]["default"] == "topo"
