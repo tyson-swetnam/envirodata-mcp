@@ -109,11 +109,17 @@ async def test_sort_echo_and_filter_count_warnings(srv, router):
     ({"filters": [{"field": "county", "operator": "greaterThan", "value": "abc"}]}, "invalid_filter"),
     ({"filters": [{"field": "county", "operator": "equals"}]}, "invalid_filter"),
     ({"filters": [{"field": "county", "operator": "equals", "value": ""}]}, "invalid_filter"),
-    ({"geometry": "summary"}, "invalid_input"),
+    ({"geometry": "summary", "limit": 101}, "invalid_input"),  # limit <= 100 with geometry
+    ({"geometry": "full", "limit": 500}, "invalid_input"),
     ({"aoi": {"type": "point", "lon": 35.08, "lat": -106.65}}, "invalid_input"),
-    ({"aoi": {"type": "file", "path": "/tmp/x.geojson"}}, "invalid_input"),
+    ({"aoi": {"type": "file", "path": "/tmp/x.geojson"}}, "invalid_input"),  # ENVIRODATA_FILES_DIR unset
+    ({"cursor": "abc"}, "invalid_input"),  # cursor without a multi-part AOI
     ({"aoi": {"type": "geojson", "geometry": {"type": "MultiPolygon", "coordinates": [
-        [SQUARE], [[[-105.7, 35.0], [-105.6, 35.0], [-105.6, 35.1], [-105.7, 35.0]]]]}}}, "invalid_input"),
+        [SQUARE], [[[-105.7, 35.0], [-105.6, 35.0], [-105.6, 35.1], [-105.7, 35.0]]]]}}, "offset": 5},
+     "invalid_input"),  # offset with a per-part AOI
+    ({"aoi": {"type": "geojson", "geometry": {"type": "MultiPolygon", "coordinates": [
+        [SQUARE], [[[-105.7, 35.0], [-105.6, 35.0], [-105.6, 35.1], [-105.7, 35.0]]]]}}, "cursor": "!!"},
+     "invalid_input"),  # malformed cursor
 ])
 async def test_validation_before_any_request(srv, router, args, code):
     out, err = await call(srv, "query_features", {"layer": 17, **args})
@@ -461,11 +467,11 @@ async def test_download_link_mode(srv, router):
     assert len(data_calls(router)) == 0  # never HEAD/GET the export
 
 
-async def test_download_blocked_and_save_mode(srv, router):
-    out, err = await call(srv, "download_layer", {"layer": 332})
-    assert err and out["error"]["code"] == "download_blocked" and "nhnm@unm.edu" in out["error"]["hint"]
-    out, err = await call(srv, "download_layer", {"layer": 17, "mode": "save"})
-    assert err and out["error"]["code"] == "invalid_input" and "M1b" in out["error"]["message"]
+async def test_download_blocked_in_both_modes(srv, router):
+    for mode in ("link", "save"):
+        out, err = await call(srv, "download_layer", {"layer": 332, "mode": mode})
+        assert err and out["error"]["code"] == "download_blocked" and "nhnm@unm.edu" in out["error"]["hint"]
+    assert len(data_calls(router)) == 0  # refused before any request (save mode: tests/unit/test_download_save.py)
 
 
 # ---- get_saved_map ---------------------------------------------------------------------------------------

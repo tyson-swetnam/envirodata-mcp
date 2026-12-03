@@ -7,6 +7,8 @@
 - The whole request line must fit within 4,000 bytes (gunicorn's limit is 4,094). Rings
   that do not fit are simplified with Douglas-Peucker in metres at increasing tolerance and
   then buffered outward by the tolerance, so the query area is a superset of the AOI.
+- Multi-part AOIs queried part by part encode each part on its own (``part=``), with the same
+  rules; ``combine_encodings`` summarizes them for the result's ``aoi`` object.
 """
 
 from __future__ import annotations
@@ -100,17 +102,21 @@ def encode_for_attributes(
     path: str,
     other_params: Mapping[str, Any] | None = None,
     budget_bytes: int = REQUEST_LINE_BUDGET,
+    part: int = 0,
 ) -> EncodedAOI:
-    """Return the AOI query parameters that fit the request-line budget."""
+    """Return the AOI query parameters that fit the request-line budget.
+
+    ``part`` selects one of ``prepared.query_polygons`` (the AOI, its hull, or one part).
+    """
     base = dict(other_params or {})
-    if prepared.kind == "bbox" and prepared.bbox is not None:
+    if prepared.kind == "bbox" and prepared.bbox is not None and prepared.method == "single":
         minx, miny, maxx, maxy = prepared.bbox
         params = {"bbox": f"{minx:.6f},{miny:.6f},{maxx:.6f},{maxy:.6f}"}
         if request_line_length("GET", path, {**base, **params}) > budget_bytes:
             raise EnviroDataError("too_large", "the request is too long for the site", hint=REQUEST_LINE_HINT)
         return EncodedAOI(params=params)
 
-    poly = prepared.geometry
+    poly = prepared.query_polygons[part]
     enc = EncodedAOI(params={})
     if poly.interiors:
         enc.holes_dropped = len(poly.interiors)
@@ -144,6 +150,39 @@ def encode_for_attributes(
             )
             return enc
     raise EnviroDataError("too_large", "the AOI is too complex to send to the site", hint=REQUEST_LINE_HINT)
+
+
+def encode_parts(
+    prepared: PreparedAOI, *, path: str, other_params: Mapping[str, Any] | None = None,
+) -> list[EncodedAOI]:
+    """One encoding per query polygon (a single one unless the AOI is queried per part)."""
+    return [encode_for_attributes(prepared, path=path, other_params=other_params, part=i)
+            for i in range(prepared.query_parts)]
+
+
+def combine_encodings(encs: list[EncodedAOI]) -> EncodedAOI:
+    """Summarize several part encodings: superset/simplified if any part is, largest tolerance,
+    total holes dropped, and one warning of each kind."""
+    if len(encs) == 1:
+        return encs[0]
+    out = EncodedAOI(params={})
+    out.superset = any(e.superset for e in encs)
+    out.simplified = any(e.simplified for e in encs)
+    tols = [e.tolerance_m for e in encs if e.tolerance_m is not None]
+    out.tolerance_m = max(tols) if tols else None
+    out.holes_dropped = sum(e.holes_dropped for e in encs)
+    if out.holes_dropped:
+        out.warnings.append(
+            f"{out.holes_dropped} hole(s) in the AOI parts were dropped (the site accepts a single outer ring "
+            "only), so results may include features inside the holes"
+        )
+    n_simpl = sum(1 for e in encs if e.simplified)
+    if n_simpl:
+        out.warnings.append(
+            f"{n_simpl} of {len(encs)} AOI parts were simplified (tolerance up to {out.tolerance_m:g} m) and "
+            "expanded by the same distance to fit the site's URL limit; results are a superset of the AOI"
+        )
+    return out
 
 
 def ring_polygon(ring: list[list[float]]) -> Polygon:

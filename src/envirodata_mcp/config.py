@@ -332,11 +332,11 @@ def startup_report(settings: Settings) -> str:
         "envirodata-mcp startup",
         f"  origin: {settings.origin}{' (TESTING MODE)' if settings.testing else ''}",
         f"  testing mode: {'on' if settings.testing else 'off'} ({src.get('ENVIRODATA_TESTING', 'default')})",
-        "  tier public: on (M1a tools)",
+        "  tier public: on",
         "  tier account: "
         + ("credentials configured; account tools arrive in M2" if tiers["account"] else "off")
         + f" (credentials: {settings.credentials_source or 'none'})",
-        f"  tier writes: off in M1a (ENVIRODATA_ENABLE_WRITES={'1' if settings.enable_writes else '0'}, "
+        f"  tier writes: off (not shipped yet; ENVIRODATA_ENABLE_WRITES={'1' if settings.enable_writes else '0'}, "
         f"{src.get('ENVIRODATA_ENABLE_WRITES', 'default')})",
         f"  tier project writes: not shipped in v1 ({src.get('ENVIRODATA_ENABLE_PROJECT_WRITES', 'default')})",
         f"  hidden tables: {'on' if settings.enable_hidden_tables else 'off'} "

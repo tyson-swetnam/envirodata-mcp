@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from mcp_types import CallToolResult, TextContent
+from mcp_types import CallToolResult, ImageContent, TextContent
 from pydantic import BaseModel, ValidationError
 
 from ..catalog.fields import FieldCache
@@ -18,7 +18,9 @@ from ..client.errors import EnviroDataError
 from ..client.http import EnviroDataClient
 from ..config import Settings
 from ..safety.budget import Path, enforce_result_budget, serialize
+from ..safety.files import DownloadDir
 from ..safety.provenance import CallContext
+from ..safety.quotas import SaveQuota
 from ..safety.sanitize import sanitize_text
 
 log = logging.getLogger("envirodata_mcp.tools")
@@ -33,6 +35,20 @@ class AppState:
     catalog: CatalogStore
     fields: FieldCache
     extra: dict[str, Any] = field(default_factory=dict)
+    # ENVIRODATA_DOWNLOAD_DIR, realpath() taken when the state is built (server start).
+    downloads: DownloadDir | None = None
+    # Created on the first save (it touches ENVIRODATA_CACHE_DIR).
+    save_quota: SaveQuota | None = None
+
+    def get_downloads(self) -> DownloadDir:
+        if self.downloads is None:
+            self.downloads = DownloadDir(self.settings.download_dir)
+        return self.downloads
+
+    def get_save_quota(self) -> SaveQuota:
+        if self.save_quota is None:
+            self.save_quota = SaveQuota(self.settings.cache_dir)
+        return self.save_quota
 
     async def get_catalog(self, call: CallContext, progress: Progress | None = None) -> Catalog:
         async def cat_progress(i: int, n: int, msg: str) -> None:
@@ -67,10 +83,13 @@ def error_result(err: EnviroDataError) -> CallToolResult:
                           isError=True)
 
 
-def ok_result(data: dict[str, Any]) -> CallToolResult:
+def ok_result(data: dict[str, Any], images: list[ImageContent] | None = None) -> CallToolResult:
     # The same JSON goes out twice (structuredContent and, for older clients, TextContent);
     # run_tool budgets each copy at half of ENVIRODATA_MAX_RESULT_CHARS (design §10.1).
-    return CallToolResult(content=[TextContent(type="text", text=serialize(data))], structuredContent=data)
+    # Images (render_map) follow the text; they are capped by bytes by the tool, not by characters.
+    content: list[TextContent | ImageContent] = [TextContent(type="text", text=serialize(data))]
+    content.extend(images or [])
+    return CallToolResult(content=content, structuredContent=data)
 
 
 MAX_VALIDATION_PROBLEMS = 10
@@ -115,8 +134,14 @@ async def run_tool(
     row_paths: tuple[Path, ...] = (),
     feature_paths: tuple[Path, ...] = (),
     finalize: Callable[[dict[str, Any]], None] | None = None,
+    images: list[ImageContent] | None = None,
 ) -> CallToolResult:
-    """Run one tool call inside its own request budget and build the result envelope."""
+    """Run one tool call inside its own request budget and build the result envelope.
+
+    ``images`` is a list the tool implementation fills (render_map); on success its items are
+    appended to the result content after the text and are not counted against the character
+    budget. They are dropped on error.
+    """
     budget = RequestBudget(state.settings.max_requests_per_call)
     call = CallContext(budget=budget)
     try:
@@ -142,4 +167,4 @@ async def run_tool(
         warn = "result truncated to fit the result size budget"
         if warn not in meta.get("warnings", []):
             meta.setdefault("warnings", []).append(warn)
-    return ok_result(payload)
+    return ok_result(payload, images)

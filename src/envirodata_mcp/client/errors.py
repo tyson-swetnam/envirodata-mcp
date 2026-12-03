@@ -206,6 +206,15 @@ def normalize(
             **common,
         )
 
+    # --- download blocked (any 403 on a download route, even with an empty body) -----
+    if download_route and status == 403:
+        raise EnviroDataError(
+            "download_blocked",
+            "downloads are disabled for this layer by the site",
+            server_message=_html_message(body) if _looks_html(ct, body) else None,
+            **common,
+        )
+
     # --- empty body with no content type ---------------------------------------------
     if not raw and not ct:
         if status >= 500:
@@ -216,15 +225,6 @@ def normalize(
                 **common,
             )
         raise EnviroDataError("empty_response", "the site returned an empty response", **common)
-
-    # --- download blocked ---------------------------------------------------------------
-    if download_route and status == 403:
-        raise EnviroDataError(
-            "download_blocked",
-            "downloads are disabled for this layer by the site",
-            server_message=_html_message(body) if _looks_html(ct, body) else None,
-            **common,
-        )
 
     # --- gateway errors are retryable -------------------------------------------------
     if status in (502, 503, 504):

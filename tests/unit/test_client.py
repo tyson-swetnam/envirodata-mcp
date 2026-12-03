@@ -211,3 +211,44 @@ async def test_cookies_not_kept(client, router):
     await client.get_json("/ogc/layers")
     await client.get_json("/ogc/layers")
     assert "cookie" not in route.calls[1].request.headers
+
+
+# ---- response-body caps (design §10.1) ------------------------------------------------------------------
+async def test_gzip_body_past_the_cap_is_refused_while_streaming(client, router, monkeypatch):
+    import gzip
+
+    from envirodata_mcp.client import http as H
+
+    monkeypatch.setitem(H.BODY_CAPS, "/ogc/geometry/{table}", 10_000)
+    bomb = gzip.compress(b'{"features":[' + b" " * 1_000_000 + b"]}")
+    assert len(bomb) < 10_000  # small on the wire, large decoded
+    route = router.post(f"{ORIGIN}/ogc/geometry/syn_air_sites").mock(return_value=httpx.Response(
+        200, content=bomb, headers={"content-encoding": "gzip", "content-type": "application/json"}))
+    with pytest.raises(EnviroDataError) as ei:
+        await client.post_json("/ogc/geometry/syn_air_sites", {"ids": [1]})
+    assert ei.value.code == "too_large" and ei.value.endpoint_template == "/ogc/geometry/{table}"
+    assert route.call_count == 1  # not retried
+    ok = gzip.compress(b'{"features":[]}')
+    route.mock(return_value=httpx.Response(200, content=ok, headers={"content-encoding": "gzip",
+                                                                      "content-type": "application/json"}))
+    assert await client.post_json("/ogc/geometry/syn_air_sites", {"ids": [1]}) == {"features": []}
+
+
+async def test_plain_body_past_the_default_cap(client, router, monkeypatch):
+    from envirodata_mcp.client import http as H
+
+    monkeypatch.setattr(H, "DEFAULT_BODY_CAP", 1_000)
+    router.get(f"{ORIGIN}/ogc/layers").mock(return_value=httpx.Response(200, json={"x": "y" * 5_000}))
+    with pytest.raises(EnviroDataError) as ei:
+        await client.get_json("/ogc/layers")
+    assert ei.value.code == "too_large"
+    router.get(f"{ORIGIN}/ogc/layers").mock(return_value=httpx.Response(200, json={"x": "y"}))
+    assert await client.get_json("/ogc/layers") == {"x": "y"}
+
+
+async def test_error_status_still_normalized_after_streaming(client, router):
+    router.get(f"{ORIGIN}/ogc/attributes/syn_air_sites").mock(
+        return_value=httpx.Response(404, json={"error": "nope"}))
+    with pytest.raises(EnviroDataError) as ei:
+        await client.get_json("/ogc/attributes/syn_air_sites", {"limit": 1})
+    assert ei.value.code == "not_found" and ei.value.http_status == 404

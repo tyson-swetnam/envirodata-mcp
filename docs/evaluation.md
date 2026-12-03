@@ -723,3 +723,16 @@ About 35 public requests, made one per second without logging in. Test layer: `a
 | 9 | Hidden table `epa_air_now_monitor_sites` | Queryable. `total_count` is 1,512, with 42 columns. |
 | 10 | `column_aliases` structure | A dict mapping **raw name to alias**, for example `{"ai_name":"Facility Name","county":"County",...}`. It also contains `"geometry":"geometry"` and `"id":"edb_id"`. `display_columns` is a list parallel to `columns`, where `id` and `mvt_id` keep their raw names. **Rows are keyed by `display_columns`.** |
 | 11 | `/ogc/geometry` encoding (M1b check) | **GeoJSON geometry objects in EPSG:4326, lon/lat**, with 7 decimal places. Polygon layers return a MultiPolygon. `id` matches the attribute row `id`, for example county 16. |
+
+## Addendum: M1b verification results (observed 2026-12-02)
+
+There were 15 public GET requests, sent one per second without logging in. Response bodies were not kept, only their status, headers, size and image dimensions.
+
+| # | Question | Result |
+|---|---|---|
+| 12a | GetMap at a non-square size | **The size is honoured.** A 768×155 request (bbox -109,34 to -103,35, height from the aspect formula) returned a 768×155 RGBA PNG. A 512×764 request (bbox -104.9,31.9 to -102.9,34.4) returned 512×764. `nm_geology` at 768×155 returned a 216 KB image. Each responded in under 0.6 s. |
+| 12b | GetMap of an empty view and of an invisible layer | **Pixels cannot tell them apart.** A tiny box with no facilities returned a fully transparent 256×320 PNG of 398 bytes. `nm_counties_counties` over a populated box was also fully transparent (541 bytes). Both had 0 non-transparent pixels. |
+| 12c | GetMap with an inverted bbox (min > max) | **HTTP 500 `text/html`** (the Flask error page), not an OGC exception. Bounds must be validated locally. |
+| 12d | GetLegendGraphic (`SLD_VERSION=1.1.0`, `STYLE=default`) | Returns a 200 `image/png`. `air_facilities_major_title_v` gave 76×20. **`nm_geology` gave 70×2662** (one swatch per geologic unit), so legend images need a size cap. `nm_counties_counties` returns a visible 76×20 swatch **although its map image is invisible**, so for invisible layers the legend is misleading. |
+| 12e | Download response headers (layer 37: geojson, shp, gpkg, kml) | Each returned 200 with `Content-Disposition: attachment; filename=<table>.<ext>` (shp gives `<table>.zip`) and a `Content-Length`. There was no `Accept-Ranges` header in these responses, and no `Content-Encoding`. Content types: `application/json`, `application/zip`, `application/geopackage+sqlite3`, `application/vnd.google-earth.kml+xml; charset=utf-8`. Magic bytes match each format (`{`, `PK\x03\x04`, `SQLite format 3`, `<?xml`). Sizes were 62–136 KB, and each export took 0.1–0.4 s for this 136-feature layer. |
+| 12f | Blocked download (298) | 403 `text/html`, 124 bytes. It has no `Content-Disposition` header. |

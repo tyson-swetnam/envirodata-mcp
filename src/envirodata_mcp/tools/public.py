@@ -6,10 +6,13 @@ returns a Pydantic result model. ``server.py`` wraps them as MCP tools.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
+from functools import partial
 from typing import Any
 
+import anyio
 from shapely.geometry import Point
 
 from .. import PRODUCTION_ORIGIN
@@ -19,17 +22,25 @@ from ..catalog.search import search
 from ..catalog.store import Catalog, LayerRecord
 from ..client.errors import BudgetExhausted, EnviroDataError
 from ..client.http import request_line_length
-from ..geo.aoi import PreparedAOI, prepare_aoi
+from ..geo.aoi import FileAOI, PreparedAOI, prepare_aoi
 from ..geo.axis import check_lonlat, outside_nm_warning, reject_swapped
 from ..geo.buffer import FT_TO_M, buffer_feet
 from ..geo.coords import parse_coordinates
-from ..geo.encode import REQUEST_LINE_BUDGET, EncodedAOI, encode_for_attributes
+from ..geo.encode import (
+    REQUEST_LINE_BUDGET,
+    EncodedAOI,
+    combine_encodings,
+    encode_for_attributes,
+    encode_parts,
+)
 from ..models import (
     CATEGORIES,
     COMPARISON_OPERATORS,
     NO_VALUE_OPERATORS,
     AOISummary,
     DownloadLinkResult,
+    DownloadSaveResult,
+    FeatureCollectionOut,
     FieldOut,
     FieldValuesResult,
     Filter,
@@ -60,6 +71,28 @@ from ..safety.sanitize import (
     sanitize_text,
 )
 from .common import AppState, Progress, layer_brief, require_queryable
+from .download import save_layer
+from .geometry import (
+    MAX_GEOMETRY_LIMIT,
+    GeometryOutput,
+    attach_geometry,
+    count_page_vertices,
+    empty_geometry,
+    geometry_requests,
+)
+from .parts import (
+    CURSOR_HINT,
+    MAX_CURSOR_OFFSET,
+    UNION_ID_CAP,
+    decode_cursor,
+    encode_cursor,
+    finalize_cursor,
+    next_position,
+    note_skipped_row,
+    page_rows,
+    query_fingerprint,
+    union_from_ids,
+)
 
 ATTR = "/ogc/attributes/{table}"
 VALUES = "/ogc/attributes/{table}/values"
@@ -97,7 +130,7 @@ async def _progress(progress: Progress | None, i: float, n: float | None, msg: s
 def _aoi_summary(prep: PreparedAOI, enc: EncodedAOI | None) -> AOISummary:
     d = prep.summary()
     if enc is not None:
-        d["superset"] = enc.superset
+        d["superset"] = bool(d["superset"] or enc.superset)  # a hull is a superset already
         d["simplified"] = enc.simplified
         d["tolerance_m"] = enc.tolerance_m
         d["holes_dropped"] = enc.holes_dropped or None
@@ -106,6 +139,61 @@ def _aoi_summary(prep: PreparedAOI, enc: EncodedAOI | None) -> AOISummary:
 
 def _attr_path(rec: LayerRecord) -> str:
     return f"/ogc/attributes/{rec.name}"
+
+
+async def prepare_aoi_for(state: AppState, aoi: Any, *, max_area_km2: float | None = None,
+                          area_cap_for: str = "queries") -> PreparedAOI:
+    """``prepare_aoi`` with the configured caps (the query area cap unless ``max_area_km2`` is
+    given); file AOIs are read in a worker thread."""
+    cap = state.settings.max_query_aoi_km2 if max_area_km2 is None else max_area_km2
+    fn = partial(prepare_aoi, aoi, max_area_km2=cap, files_dir=state.settings.files_dir,
+                 area_cap_for=area_cap_for)
+    if isinstance(aoi, FileAOI):
+        return await anyio.to_thread.run_sync(fn)
+    return fn()
+
+
+PARTS_LINE_HINT = (
+    "the AOI parts and filters together are too long for a URL; simplify the AOI, use a bbox, or use fewer filters"
+)
+UNION_UPPER_WARNING = (
+    "the AOI parts' counts add up to more than {cap:,}, so total_count is their sum: an upper bound (a feature in "
+    "several parts is counted once per part)"
+)
+UNION_LOWER_WARNING = "the site truncated an id list, so total_count (the union over the AOI parts) is a lower bound"
+UNION_FAILED_WARNING = (
+    "the union count over the AOI parts could not be computed; total_count is the sum of the per-part counts "
+    "(an upper bound)"
+)
+
+
+async def _union_count(state: AppState, call: CallContext, path: str, base: dict[str, Any],
+                       encs: list[EncodedAOI], totals: list[int], parts: list[int]) -> tuple[int, bool] | None:
+    """Exact union of per-part matches via ``ids_only`` (eval addendum #6: it obeys ``limit``).
+
+    ``limit`` is the part's total + 1 so a complete list is never reported as truncated.
+    Returns ``(count, exact)``, or None if any request fails (the caller falls back to the sum).
+    """
+    lists: list[tuple[list[Any], bool, int]] = []
+    keep = {k: v for k, v in base.items() if k not in ("limit", "offset", "order_by", "order_dir")}
+    for i in parts:
+        req = {**keep, "ids_only": 1, "limit": totals[i] + 1, "offset": 0, **encs[i].params}
+        try:
+            check_request_line(path, req, hint=PARTS_LINE_HINT)
+            payload = await state.client.get_json(path, req)
+        except EnviroDataError:  # BudgetExhausted included: degrade to the upper bound
+            return None
+        call.mark_retrieved()
+        ids = payload.get("ids") if isinstance(payload, dict) else None
+        if not isinstance(ids, list):
+            return None
+        lists.append((ids, bool(payload.get("truncated")), totals[i]))
+    return union_from_ids(lists)
+
+
+def _row_key(r: dict[str, Any]) -> Any:
+    rid = r.get("id")
+    return rid if isinstance(rid, int | str) and not isinstance(rid, bool) else None
 
 
 def _as_int(v: Any) -> int | None:
@@ -313,19 +401,27 @@ def _unknown_field(name: str, fi: FieldInfo, what: str = "field") -> EnviroDataE
 async def query_features_impl(
     state: AppState, call: CallContext, *, layer: int | str, aoi: Any, filters: list[Filter] | None,
     logic: str, fields: list[str] | None, order_by: str | None, order_dir: str, limit: int, offset: int,
-    geometry: str, progress: Progress | None = None,
+    geometry: str, cursor: str | None = None, progress: Progress | None = None,
 ) -> QueryFeaturesResult:
     # ---- validation that needs no I/O -------------------------------------------------------
-    if geometry != "none":
-        raise EnviroDataError("invalid_input", "geometry output arrives in M1b; use geometry=\"none\"",
-                              hint="omit geometry, or use download_layer for full geometry")
+    if geometry != "none" and limit > MAX_GEOMETRY_LIMIT:
+        raise EnviroDataError("invalid_input", f"limit is at most {MAX_GEOMETRY_LIMIT} when geometry is requested",
+                              hint="page with a smaller limit, or use download_layer for the whole layer")
     if fields is not None and len(fields) > MAX_FIELDS:
         raise EnviroDataError("invalid_input", f"at most {MAX_FIELDS} fields may be requested")
     flt = validate_filter_values(filters or [])
-    prep = prepare_aoi(aoi, max_area_km2=state.settings.max_query_aoi_km2) if aoi is not None else None
+    prep = await prepare_aoi_for(state, aoi) if aoi is not None else None
     if prep:
         for w in prep.warnings:
             call.warn(w)
+    per_part = prep is not None and prep.per_part
+    if cursor is not None and not per_part:
+        raise EnviroDataError("invalid_input", "cursor applies only to multi-part AOIs that are queried part by part",
+                              hint="page with offset (next_offset) for this query")
+    if per_part and offset:
+        raise EnviroDataError("invalid_input", "offset is not used for multi-part AOIs queried part by part",
+                              hint="page with cursor: pass next_cursor from the previous page")
+    cur = decode_cursor(cursor, prep.query_parts) if (cursor is not None and prep is not None) else None
 
     cat = await state.get_catalog(call, progress)
     rec = cat.resolve(layer)
@@ -334,7 +430,11 @@ async def query_features_impl(
     needs_fields = bool(flt or fields or order_by)
     fi_cached = state.fields.cached(rec.name)
     probe = needs_fields and fi_cached is None
-    call.budget.check_estimate(1 + (1 if probe else 0), what="this query")
+    # Per part: one request for rows/count and at most one ids_only request for the union count;
+    # plus the geometry batches for the page's ids (design §9.1).
+    n_req = 2 * prep.query_parts if (prep is not None and per_part) else 1
+    n_req += geometry_requests(geometry, limit)
+    call.budget.check_estimate(n_req + (1 if probe else 0), what="this query")
 
     fi: FieldInfo | None = fi_cached
     if probe:
@@ -371,6 +471,12 @@ async def query_features_impl(
     enc = None
     path = _attr_path(rec)
     check_request_line(path, params)  # filters alone must fit (no AOI hint when there is no AOI)
+    if prep is not None and per_part:
+        return await _query_per_part(
+            state, call, rec=rec, prep=prep, fi=fi, path=path, params=params, resolved=resolved, logic=logic,
+            sel_raw=sel_raw, order_raw=order_raw, order_dir=order_dir, limit=limit, cur=cur, progress=progress,
+            geometry=geometry,
+        )
     if prep is not None:
         enc = encode_for_attributes(prep, path=path, other_params=params)
         for w in enc.warnings:
@@ -396,6 +502,7 @@ async def query_features_impl(
         cols = ["id", *cols]
     rows = _project(rows, cols, resp_fi, keyed_by)
     omitted = [c for c in resp_fi.columns if c not in cols and c not in INTERNAL_COLUMNS]
+    geo = await _geometry_for(state, call, rec, rows, geometry)
 
     # ---- runtime checks ------------------------------------------------------------------------
     if order_raw:
@@ -422,7 +529,7 @@ async def query_features_impl(
         rows_keyed_by=keyed_by,  # type: ignore[arg-type]
         columns=[{"name": c, "alias": resp_fi.alias(c)} for c in cols],  # type: ignore[misc]
         omitted_columns=omitted,
-        rows=rows,
+        **_geometry_fields(geo),
         aoi=_aoi_summary(prep, enc) if prep else None,
         absence_note=ABSENCE_NOTE if total == 0 else None,
         meta=call.meta(),
@@ -430,11 +537,165 @@ async def query_features_impl(
     return result
 
 
+async def _geometry_for(state: AppState, call: CallContext, rec: LayerRecord, rows: list[dict[str, Any]],
+                        geometry: str) -> GeometryOutput:
+    geo = (await attach_geometry(state, call, rec, rows, geometry) if rows
+           else empty_geometry(geometry, state.settings.max_result_chars))
+    for w in geo.warnings:
+        call.warn(w)
+    return geo
+
+
+def _geometry_fields(geo: GeometryOutput) -> dict[str, Any]:
+    return {
+        "rows": geo.rows,
+        "geometry_mode": geo.mode,
+        "features": FeatureCollectionOut(**geo.features) if geo.features is not None else None,
+        "geometry_info": geo.info,
+    }
+
+
+async def _query_per_part(
+    state: AppState, call: CallContext, *, rec: LayerRecord, prep: PreparedAOI, fi: FieldInfo | None, path: str,
+    params: dict[str, Any], resolved: list[tuple[str, str, Any]], logic: str, sel_raw: list[str] | None,
+    order_raw: str | None, order_dir: str, limit: int, cur: tuple[int, int, str] | None,
+    progress: Progress | None, geometry: str = "none",
+) -> QueryFeaturesResult:
+    """One page of a multi-part AOI queried part by part (design §3.4; paging rules in tools/parts.py)."""
+    q = query_fingerprint(table=rec.name, geometry=prep.geometry, filters=resolved, logic=logic,
+                          order_by=order_raw, order_dir=order_dir, fields=sel_raw)
+    if cur is not None and cur[2] != q:
+        raise EnviroDataError("invalid_input", "the cursor belongs to a different query (layer, AOI, filters, "
+                                               "order or fields differ)", hint=CURSOR_HINT)
+    p, o = (cur[0], cur[1]) if cur is not None else (0, 0)
+    n = prep.query_parts
+    # Each part is encoded once, sized for the widest request (a page or an id list), so page
+    # and count requests send the same ring.
+    widest = {**params, "ids_only": 1, "limit": max(limit, UNION_ID_CAP + 1), "offset": MAX_CURSOR_OFFSET}
+    encs = encode_parts(prep, path=path, other_params=widest)
+    agg = combine_encodings(encs)
+    for w in agg.warnings:
+        call.warn(w)
+
+    totals: list[int] = []
+    rows_out: list[dict[str, Any]] = []
+    seen: set[Any] = set()
+    need = limit
+    keyed_by = "raw"
+    resp_fi: FieldInfo | None = None
+    cols: list[str] = []
+    last_end: tuple[int, int] | None = None  # (part, end offset) of the last part rows were read from
+    sort_checked = False
+    for i in range(n):
+        await _progress(progress, i, n, f"part {i + 1} of {n}")
+        want = limit > 0 and i >= p and need > 0
+        start = o if i == p else 0
+        req = {**params, "limit": need if want else 1, "offset": start if want else 0, **encs[i].params}
+        check_request_line(path, req, hint=PARTS_LINE_HINT)
+        payload = await state.client.get_json(path, req)
+        call.mark_retrieved()
+        if not isinstance(payload, dict):
+            raise EnviroDataError("upstream_error", "attribute response is not an object", endpoint_template=ATTR)
+        total = _as_int(payload.get("total_count"))
+        if total is None:
+            raise EnviroDataError("upstream_error", "attribute response has no total_count", endpoint_template=ATTR)
+        totals.append(total)
+        if resp_fi is None:
+            resp_fi = field_info_from_response(rec.name, payload)
+            if resp_fi.collision_warning:
+                call.warn(resp_fi.collision_warning)
+            cols = sel_raw if sel_raw is not None else resp_fi.default_columns()
+            if "id" in resp_fi.columns and "id" not in cols:
+                cols = ["id", *cols]
+        if not want:
+            continue
+        if order_raw and not sort_checked:
+            sort_checked = True
+            echo_by, echo_dir = payload.get("order_by"), payload.get("order_dir")
+            if echo_by not in (order_raw, resp_fi.display.get(order_raw)) or str(echo_dir or "").lower() != order_dir:
+                call.warn(SORT_WARNING)
+        raw = _features(payload)[:need]
+        # An empty answer before the part's end (data changed, or the site stopped early)
+        # ends the part, so a cursor can never loop on it.
+        last_end = (i, start + len(raw) if raw else max(start, total))
+        need -= len(raw)
+        rows, keyed_by = _prepare_rows(raw, resp_fi)
+        for r in _project(rows, cols, resp_fi, keyed_by):
+            key = _row_key(r)
+            if key is not None and key in seen:
+                continue  # the same feature from an earlier part of this page
+            if key is not None:
+                seen.add(key)
+            r["aoi_part"] = i
+            rows_out.append(r)
+    assert resp_fi is not None
+
+    pos = next_position(totals, *last_end) if last_end is not None else None
+    upper = sum(totals)
+    nonzero = [i for i, t in enumerate(totals) if t > 0]
+    total_count, exactness = upper, "exact"
+    if len(nonzero) > 1:
+        if upper > UNION_ID_CAP:
+            exactness = "upper_bound"
+            call.warn(UNION_UPPER_WARNING.format(cap=UNION_ID_CAP))
+        else:
+            got = await _union_count(state, call, path, params, encs, totals, nonzero)
+            if got is None:
+                exactness = "upper_bound"
+                call.warn(UNION_FAILED_WARNING)
+            else:
+                total_count, exact = got
+                if not exact:
+                    exactness = "approximate"
+                    call.warn(UNION_LOWER_WARNING)
+
+    baseline = fi.total_count if fi is not None else None
+    if exactness == "exact" and baseline and total_count == baseline:
+        call.warn(FILTER_WARNING if resolved else AOI_WARNING)
+    if rec.hidden:
+        call.warn("hidden OGC table: not shown in the site's web map")
+    call.add_provenance(rec, ATTR)
+    omitted = [c for c in resp_fi.columns if c not in cols and c not in INTERNAL_COLUMNS]
+    geo = await _geometry_for(state, call, rec, rows_out, geometry)
+    return QueryFeaturesResult(
+        layer=LayerBrief(**layer_brief(rec)),
+        total_count=total_count,
+        count_exactness=exactness,  # type: ignore[arg-type]
+        total_count_upper_bound=upper,
+        total_count_by_part=totals,
+        returned_count=len(rows_out),
+        offset=None,
+        next_offset=None,
+        cursor=encode_cursor(p, o, q),
+        next_cursor=encode_cursor(pos[0], pos[1], q) if pos else None,
+        rows_keyed_by=keyed_by,  # type: ignore[arg-type]
+        columns=[{"name": c, "alias": resp_fi.alias(c)} for c in cols],  # type: ignore[misc]
+        omitted_columns=omitted,
+        **_geometry_fields(geo),
+        aoi=_aoi_summary(prep, agg),
+        absence_note=ABSENCE_NOTE if total_count == 0 else None,
+        meta=call.meta(),
+    )
+
+
 def finalize_query(data: dict[str, Any]) -> None:
-    rows = data.get("rows") or []
+    info = data.get("geometry_info")
+    if isinstance(info, dict) and data.get("geometry_mode") == "full":
+        info["vertex_count"] = count_page_vertices(data)  # after a result-size cut
+    if finalize_cursor(data):  # multi-part page: next_cursor instead of next_offset
+        return
+    prev = data.get("returned_count")
+    rows = page_rows(data)
     data["returned_count"] = len(rows)
     total = data.get("total_count")
     off = data.get("offset") or 0
+    if not rows:
+        if isinstance(prev, int) and prev > 0:
+            # The cut emptied the page: its first row does not fit even alone. Skip just that row,
+            # so next_offset never repeats the offset just requested (an endless paging loop).
+            data["next_offset"] = off + 1 if isinstance(total, int) and off + 1 < total else None
+            note_skipped_row(data)
+        return  # (a page that had no rows to cut keeps its own next_offset)
     if isinstance(total, int) and off + len(rows) < total:
         data["next_offset"] = off + len(rows)
 
@@ -446,7 +707,7 @@ async def get_field_values_impl(
     state: AppState, call: CallContext, *, layer: int | str, field: str, aoi: Any, limit: int,
     progress: Progress | None = None,
 ) -> FieldValuesResult:
-    prep = prepare_aoi(aoi, max_area_km2=state.settings.max_query_aoi_km2) if aoi is not None else None
+    prep = await prepare_aoi_for(state, aoi) if aoi is not None else None
     if prep:
         for w in prep.warnings:
             call.warn(w)
@@ -454,7 +715,8 @@ async def get_field_values_impl(
     rec = cat.resolve(layer)
     require_queryable(rec)
     probe = state.fields.cached(rec.name) is None
-    call.budget.check_estimate(1 + (1 if probe else 0), what="this lookup")
+    n = prep.query_parts if prep is not None else 1  # one /values request per AOI part
+    call.budget.check_estimate(n + (1 if probe else 0), what="this lookup")
     fi = await state.fields.get(rec.name)
     raw = fi.resolve(field)
     if raw is None:
@@ -462,24 +724,38 @@ async def get_field_values_impl(
     path = f"/ogc/attributes/{rec.name}/values"
     params: dict[str, Any] = {"field": raw}
     check_request_line(path, params, hint="the field name is too long for a URL")
+    encs: list[EncodedAOI | None] = [None]
     enc = None
     if prep is not None:
-        enc = encode_for_attributes(prep, path=path, other_params=params)
+        encs = list(encode_parts(prep, path=path, other_params=params))
+        enc = combine_encodings(encs)  # type: ignore[arg-type]
         for w in enc.warnings:
             call.warn(w)
-        params.update(enc.params)
-    payload = await state.client.get_json(path, params)
-    call.mark_retrieved()
-    call.add_provenance(rec, VALUES)
     server_trunc = False
-    if isinstance(payload, dict):
-        values = payload.get("values")
-        server_trunc = bool(payload.get("truncated"))
-    else:
-        values = payload
-    if not isinstance(values, list):
-        raise EnviroDataError("upstream_error", "values response has no value list", endpoint_template=VALUES)
-    clean = [sanitize_cell(v, CAP_CELL) for v in values]
+    clean: list[Any] = []
+    seen: set[str] = set()
+    for i, e in enumerate(encs):
+        if n > 1:
+            await _progress(progress, i, n, f"part {i + 1} of {n}")
+        payload = await state.client.get_json(path, {**params, **(e.params if e is not None else {})})
+        call.mark_retrieved()
+        if isinstance(payload, dict):
+            values = payload.get("values")
+            server_trunc = server_trunc or bool(payload.get("truncated"))
+        else:
+            values = payload
+        if not isinstance(values, list):
+            raise EnviroDataError("upstream_error", "values response has no value list", endpoint_template=VALUES)
+        for v in values:
+            c = sanitize_cell(v, CAP_CELL)
+            key = json.dumps(c, sort_keys=True, default=str)
+            if key not in seen:  # distinct across AOI parts
+                seen.add(key)
+                clean.append(c)
+    call.add_provenance(rec, VALUES)
+    if n > 1:
+        with contextlib.suppress(TypeError):  # mixed types keep their first-seen order
+            clean.sort()
     truncated = server_trunc or len(clean) > limit
     clean = clean[:limit]
     if server_trunc:
@@ -634,11 +910,84 @@ def finalize_identify(data: dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------------------------
 # summarize_area
 # ---------------------------------------------------------------------------------------------
+async def _summarize_layer(
+    state: AppState, call: CallContext, rec: LayerRecord, encs: list[EncodedAOI], base: dict[str, Any],
+    rows_per_layer: int, progress: Progress | None, index: int, n_layers: int, reserve: int,
+) -> tuple[SummaryLayer, bool]:
+    """Count one layer in each AOI part (one request per part; the count comes with the rows).
+
+    Returns the layer entry and whether a union count was skipped to save budget. A failing
+    request becomes the layer's ``error``; ``BudgetExhausted`` propagates to the caller.
+    """
+    brief = LayerBrief(**layer_brief(rec))
+    n = len(encs)
+    totals: list[int | None] = []
+    rows_out: list[dict[str, Any]] = []
+    seen: set[Any] = set()
+    keyed = "raw"
+    try:
+        for k, e in enumerate(encs):
+            if n == 1:
+                await _progress(progress, index, n_layers, f"layer {index + 1} of {n_layers}")
+            else:
+                await _progress(progress, index * n + k, n_layers * n,
+                                f"layer {index + 1} of {n_layers}, part {k + 1} of {n}")
+            payload = await state.client.get_json(_attr_path(rec), {**base, **e.params})
+            call.mark_retrieved()
+            if not isinstance(payload, dict):
+                raise EnviroDataError("upstream_error", "attribute response is not an object",
+                                      endpoint_template=ATTR)
+            total = _as_int(payload.get("total_count"))
+            if total is None and n > 1:
+                raise EnviroDataError("upstream_error", "attribute response has no total_count",
+                                      endpoint_template=ATTR)
+            totals.append(total)
+            rfi = field_info_from_response(rec.name, payload)
+            if rows_per_layer and len(rows_out) < rows_per_layer:
+                rows, keyed = _prepare_rows(_features(payload)[:rows_per_layer], rfi)
+                cols = rfi.default_columns()
+                if "id" in rfi.columns and "id" not in cols:  # as query_features: the de-duplication key
+                    cols = ["id", *cols]
+                for r in _project(rows, cols, rfi, keyed):
+                    key = _row_key(r)
+                    if len(rows_out) >= rows_per_layer or (key is not None and key in seen):
+                        continue
+                    if key is not None:
+                        seen.add(key)
+                    if n > 1:
+                        r["aoi_part"] = k
+                    rows_out.append(r)
+    except BudgetExhausted:
+        raise
+    except EnviroDataError as err:
+        return SummaryLayer(layer=brief, total_count=None,
+                            error={"code": err.code, "message": err.message}), False  # type: ignore[arg-type]
+    if n == 1:
+        return SummaryLayer(layer=brief, total_count=totals[0], rows_keyed_by=keyed, rows=rows_out), False  # type: ignore[arg-type]
+    counts = [t or 0 for t in totals]
+    upper = sum(counts)
+    nonzero = [i for i, t in enumerate(counts) if t > 0]
+    total, exactness, skipped = upper, "exact", False
+    if len(nonzero) > 1:
+        exactness = "upper_bound"
+        # Union counts only while the remaining layers' part requests stay within budget.
+        if upper <= UNION_ID_CAP and call.budget.remaining() - reserve >= len(nonzero):
+            got = await _union_count(state, call, _attr_path(rec), {}, encs, counts, nonzero)
+            if got is not None:
+                total, exact = got
+                exactness = "exact" if exact else "approximate"
+        else:
+            skipped = upper <= UNION_ID_CAP
+    return SummaryLayer(layer=brief, total_count=total, count_exactness=exactness,  # type: ignore[arg-type]
+                        total_count_upper_bound=upper, total_count_by_part=counts, rows_keyed_by=keyed,  # type: ignore[arg-type]
+                        rows=rows_out), skipped
+
+
 async def summarize_area_impl(
     state: AppState, call: CallContext, *, aoi: Any, layers: list[int | str] | None, category: str | None,
     rows_per_layer: int, include_zero: bool, progress: Progress | None = None,
 ) -> SummarizeAreaResult:
-    prep = prepare_aoi(aoi, max_area_km2=state.settings.max_query_aoi_km2)
+    prep = await prepare_aoi_for(state, aoi)
     for w in prep.warnings:
         call.warn(w)
     cat = await state.get_catalog(call, progress)
@@ -646,50 +995,43 @@ async def summarize_area_impl(
     if category:
         for cw in state.catalog.category_warnings:
             call.warn(cw)
-    # Single-part AOI: one request per layer (the count comes with the rows).
-    call.budget.check_estimate(len(recs) * prep.parts, what="this screening")
-    # Encode once against the longest path so every layer gets the same ring.
+    n = prep.query_parts
+    # One request per layer and AOI part (the count comes with the rows). Multi-part union
+    # counts (ids_only) are extra and only made while the budget allows.
+    call.budget.check_estimate(len(recs) * n, what="this screening")
+    # Encode once against the longest path so every layer gets the same ring(s).
     longest = max((_attr_path(r) for r in recs), key=len)
     base = {"limit": max(1, rows_per_layer), "offset": 0}
-    enc = encode_for_attributes(prep, path=longest, other_params=base)
+    widest = {**base, "ids_only": 1, "limit": UNION_ID_CAP + 1} if prep.per_part else base
+    encs = encode_parts(prep, path=longest, other_params=widest)
+    enc = combine_encodings(encs)
     for w in enc.warnings:
         call.warn(w)
     out: list[SummaryLayer] = []
     zero: list[str] = []
     not_queried: list[str] = []
+    skipped_union = False
     for i, rec in enumerate(recs):
-        await _progress(progress, i, len(recs), f"layer {i + 1} of {len(recs)}")
         call.add_provenance(rec, ATTR)
         try:
-            payload = await state.client.get_json(_attr_path(rec), {**base, **enc.params})
+            entry, skipped = await _summarize_layer(state, call, rec, encs, base, rows_per_layer, progress, i,
+                                                    len(recs), reserve=(len(recs) - i - 1) * n)
         except BudgetExhausted:
             not_queried.extend(r.name for r in recs[i:])
             call.warn("request budget reached; some layers were not queried")
             break
-        except EnviroDataError as err:
-            out.append(SummaryLayer(layer=LayerBrief(**layer_brief(rec)), total_count=None,
-                                    error={"code": err.code, "message": err.message}))  # type: ignore[arg-type]
-            continue
-        call.mark_retrieved()
-        try:
-            if not isinstance(payload, dict):
-                raise EnviroDataError("upstream_error", "attribute response is not an object",
-                                      endpoint_template=ATTR)
-            total = _as_int(payload.get("total_count"))
-            rfi = field_info_from_response(rec.name, payload)
-            rows, keyed = _prepare_rows(_features(payload)[:rows_per_layer] if rows_per_layer else [], rfi)
-            rows = _project(rows, rfi.default_columns(), rfi, keyed)
-        except EnviroDataError as err:
-            out.append(SummaryLayer(layer=LayerBrief(**layer_brief(rec)), total_count=None,
-                                    error={"code": err.code, "message": err.message}))  # type: ignore[arg-type]
-            continue
-        if total == 0:
+        skipped_union = skipped_union or skipped
+        if entry.error is None and entry.total_count == 0:
             zero.append(rec.name)
             if not include_zero:
                 continue
-        out.append(SummaryLayer(layer=LayerBrief(**layer_brief(rec)), total_count=total,
-                                rows_keyed_by=keyed, rows=rows))  # type: ignore[arg-type]
-    await _progress(progress, len(recs), len(recs), "done")
+        out.append(entry)
+    if skipped_union:
+        call.warn("some union counts over the AOI parts were skipped to stay within the request budget")
+    if any(e.count_exactness != "exact" for e in out):
+        call.warn("some layer counts are upper bounds or approximate for this multi-part AOI (see count_exactness "
+                  "and total_count_by_part)")
+    await _progress(progress, len(recs) * n, len(recs) * n, "done")
     return SummarizeAreaResult(
         aoi=_aoi_summary(prep, enc), layers=out, zero_count_layers=zero, not_queried=not_queried,
         truncated=bool(not_queried), absence_note=ABSENCE_NOTE if zero else None, meta=call.meta(),
@@ -775,7 +1117,7 @@ async def geocode_place_impl(
 
 
 # ---------------------------------------------------------------------------------------------
-# download_layer (link mode)
+# download_layer (link mode here; save mode in tools/download.py)
 # ---------------------------------------------------------------------------------------------
 DOWNLOAD_NOTE = (
     "Opening this link makes the site generate the whole statewide layer file. The file is for the "
@@ -786,11 +1128,14 @@ DOWNLOAD_NOTE = (
 async def download_layer_impl(
     state: AppState, call: CallContext, *, layer: int | str, format: str, mode: str, max_mb: int | None,
     progress: Progress | None = None,
-) -> DownloadLinkResult:
-    if mode == "save":
-        raise EnviroDataError("invalid_input", "save mode arrives in M1b", hint="use mode=\"link\"")
+) -> DownloadLinkResult | DownloadSaveResult:
+    if format not in DOWNLOAD_FORMATS:
+        raise EnviroDataError("invalid_input", f"format must be one of {', '.join(DOWNLOAD_FORMATS)}")
+    if mode not in ("link", "save"):
+        raise EnviroDataError("invalid_input", "mode must be \"link\" or \"save\"")
     if max_mb is not None and not (1 <= max_mb <= state.settings.max_download_mb):
-        raise EnviroDataError("invalid_input", f"max_mb must be between 1 and {state.settings.max_download_mb}")
+        raise EnviroDataError("invalid_input", f"max_mb must be between 1 and {state.settings.max_download_mb}",
+                              details={"max_download_mb": state.settings.max_download_mb})
     cat = await state.get_catalog(call, progress)
     rec = cat.resolve(layer)
     if rec.hidden or rec.id is None:
@@ -798,6 +1143,11 @@ async def download_layer_impl(
     if not rec.downloadable:
         raise EnviroDataError("download_blocked", "downloads are disabled for this layer by the site",
                               endpoint_template=DOWNLOAD)
+    if mode == "save":
+        # max_mb defaults to the configured ENVIRODATA_MAX_DOWNLOAD_MB (design §3.5, §9.1).
+        return await save_layer(state, call, rec, format=format,
+                                max_mb=max_mb if max_mb is not None else state.settings.max_download_mb,
+                                progress=progress)
     url = state.client.url_for(f"/data/download/layer/{rec.id}", {"format": format})
     call.add_provenance(rec, DOWNLOAD)
     call.mark_retrieved()

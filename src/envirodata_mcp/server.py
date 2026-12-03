@@ -12,7 +12,7 @@ from typing import Annotated, Any, Literal
 import httpx
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ResourceError, ToolError
-from mcp_types import CallToolResult, ToolAnnotations
+from mcp_types import CallToolResult, ImageContent, ToolAnnotations
 from pydantic import Field, ValidationError
 
 from . import __version__
@@ -26,7 +26,7 @@ from .geo.aoi import AOI
 from .logging_setup import force_quiet_http_loggers
 from .models import (
     Category,
-    DownloadLinkResult,
+    DownloadLayerResult,
     FieldValuesResult,
     Filter,
     GeocodeResult,
@@ -34,26 +34,28 @@ from .models import (
     LayerInfoResult,
     LayerRef,
     QueryFeaturesResult,
+    RenderMapResult,
     SavedMapResult,
     SearchLayersResult,
     SummarizeAreaResult,
 )
 from .resources import ABOUT_MD, GUIDE_MD, TERMS_MD, catalog_groups_json, catalog_layers_json, layer_json
 from .safety.disclaimer import SERVER_INSTRUCTIONS, UNTRUSTED_SENTENCE
+from .safety.files import DownloadDir
 from .tools import public as P
+from .tools import render_map as RM
 from .tools.common import AppState, error_result, run_tool, validation_error
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=True, destructive_hint=False)
 
 PUBLIC_TOOL_NAMES = (
     "search_layers", "get_layer_info", "query_features", "get_field_values", "identify_point",
-    "summarize_area", "geocode_place", "download_layer", "get_saved_map",
+    "summarize_area", "geocode_place", "download_layer", "get_saved_map", "render_map",
 )
 
-# Tool descriptions: the design's §9.1 text verbatim (``SPEC_DESC``), followed by a short note
-# (``M1A_NOTES``) on what this version does not offer yet, or the untrusted-text sentence where
-# §9.1 omits it. tests/unit/test_tool_descriptions.py
-# pins every SPEC_DESC entry against docs/mcp-design.md.
+# Tool descriptions: the design's §9.1 text verbatim (``SPEC_DESC``), followed by a short static
+# note (``EXTRA_NOTES``): the untrusted-text sentence where §9.1 omits it, or a usage rule.
+# tests/unit/test_tool_descriptions.py pins every SPEC_DESC entry against docs/mcp-design.md.
 SPEC_DESC = {
     "search_layers": (
         "Search the EnviroData-NM catalog of New Mexico environmental map layers (air, water, contamination, "
@@ -107,21 +109,27 @@ SPEC_DESC = {
         "Resolve an EnviroData-NM saved-map share link or UUID (…/explore/?map=<uuid>) into its view: center, "
         "zoom, basemap, and the visible layers with their titles."
     ),
+    "render_map": (
+        "Render a PNG overview of 1–5 layers for an area, using the site's default server styles and no basemap. "
+        "The colours are NOT those of the web map. Some layers (for example counties and roads) are invisible in "
+        "the server style and are listed in invisible_layers. A blank layer can also mean there are no features "
+        "in view."
+    ),
 }
 
-M1A_NOTES = {
-    "query_features": (
-        "In this version: geometry=\"none\" only (summary and full arrive later), and the AOI must merge into "
-        "one polygon."
-    ),
-    "summarize_area": "In this version the AOI must merge into one polygon.",
+EXTRA_NOTES = {
     # §2.7: every tool whose output carries server text says it is data.
     "geocode_place": UNTRUSTED_SENTENCE,
     "get_saved_map": UNTRUSTED_SENTENCE,
-    "download_layer": "In this version only mode=\"link\" is available; mode=\"save\" arrives later.",
+    # Layer titles and the server's legend images (rendered class labels) are server text.
+    "render_map": UNTRUSTED_SENTENCE,
+    # §2.1 "No mirroring": saving is an explicit request from the user; §2.5 local quota.
+    "download_layer": (
+        "Use mode=\"save\" only when the user explicitly asks to save the file; at most 10 saves per hour."
+    ),
 }
 
-DESC = {name: (text + (" " + M1A_NOTES[name] if name in M1A_NOTES else "")) for name, text in SPEC_DESC.items()}
+DESC = {name: (text + (" " + EXTRA_NOTES[name] if name in EXTRA_NOTES else "")) for name, text in SPEC_DESC.items()}
 
 
 class EnviroDataServer(MCPServer):
@@ -170,7 +178,9 @@ def build_state(
     store = CatalogStore(client, hidden_enabled=settings.enable_hidden_tables,
                          disk_cache=settings.catalog_disk_cache, cache_dir=settings.cache_dir)
     holder["store"] = store
-    return AppState(settings=settings, client=client, catalog=store, fields=FieldCache(client))
+    # The download directory's realpath() is resolved once, here, at server start (design §2.4).
+    return AppState(settings=settings, client=client, catalog=store, fields=FieldCache(client),
+                    downloads=DownloadDir(settings.download_dir))
 
 
 def build_server(settings: Settings, state: AppState | None = None, **state_kwargs: Any) -> MCPServer:
@@ -234,17 +244,30 @@ def build_server(settings: Settings, state: AppState | None = None, **state_kwar
         ] = None,
         order_by: Annotated[str | None, Field(max_length=120)] = None,
         order_dir: Literal["asc", "desc"] = "asc",
-        limit: Annotated[int, Field(ge=0, le=500, description="rows per page; 0 = count only")] = 25,
-        offset: Annotated[int, Field(ge=0, le=1_000_000)] = 0,
+        limit: Annotated[int, Field(
+            ge=0, le=500, description="rows per page; 0 = count only; at most 100 with geometry"
+        )] = 25,
+        offset: Annotated[int, Field(
+            ge=0, le=1_000_000,
+            description="row offset for paging (pass next_offset); not used for multi-part AOIs queried per part, "
+                        "which page with cursor",
+        )] = 0,
+        cursor: Annotated[str | None, Field(
+            max_length=500, description="multi-part AOIs queried per part: next_cursor from the previous page"
+        )] = None,
         geometry: Annotated[
-            Literal["none", "summary", "full"], Field(description="only \"none\" is available in this version")
+            Literal["none", "summary", "full"], Field(
+                description="summary: bbox, geodesic area and vertex count per row; full: a simplified GeoJSON "
+                            "FeatureCollection (at most 5,000 vertices per page, fewer under a small result budget; 5 "
+                            "decimals, lon/lat)")
         ] = "none",
         ctx: Context | None = None,
     ) -> Annotated[CallToolResult, QueryFeaturesResult]:
         return await run_tool(st, "query_features", lambda call: P.query_features_impl(
             st, call, layer=layer, aoi=aoi, filters=filters, logic=logic, fields=fields, order_by=order_by,
-            order_dir=order_dir, limit=limit, offset=offset, geometry=geometry, progress=_progress_fn(ctx)),
-            row_paths=(("rows",),), finalize=P.finalize_query)
+            order_dir=order_dir, limit=limit, offset=offset, geometry=geometry, cursor=cursor,
+            progress=_progress_fn(ctx)),
+            row_paths=(("rows",),), feature_paths=(("features", "features"),), finalize=P.finalize_query)
 
     @mcp.tool(name="get_field_values", description=DESC["get_field_values"], annotations=READ_ONLY)
     async def get_field_values(
@@ -303,9 +326,11 @@ def build_server(settings: Settings, state: AppState | None = None, **state_kwar
         layer: LayerRef,
         format: Literal["geojson", "gpkg", "kml", "shp"] = "geojson",
         mode: Literal["link", "save"] = "link",
-        max_mb: Annotated[int | None, Field(ge=1, le=1024)] = None,
+        max_mb: Annotated[int | None, Field(
+            ge=1, le=1024, description="mode=\"save\": abort above this size in MB; default and upper bound: "
+                                       "ENVIRODATA_MAX_DOWNLOAD_MB (100 unless configured)")] = None,
         ctx: Context | None = None,
-    ) -> Annotated[CallToolResult, DownloadLinkResult]:
+    ) -> Annotated[CallToolResult, DownloadLayerResult]:
         return await run_tool(st, "download_layer", lambda call: P.download_layer_impl(
             st, call, layer=layer, format=format, mode=mode, max_mb=max_mb, progress=_progress_fn(ctx)))
 
@@ -316,6 +341,23 @@ def build_server(settings: Settings, state: AppState | None = None, **state_kwar
     ) -> Annotated[CallToolResult, SavedMapResult]:
         return await run_tool(st, "get_saved_map", lambda call: P.get_saved_map_impl(
             st, call, uuid=uuid, progress=_progress_fn(ctx)), row_paths=(("visible_layers",),))
+
+    @mcp.tool(name="render_map", description=DESC["render_map"], annotations=READ_ONLY)
+    async def render_map(
+        layers: Annotated[list[LayerRef], Field(
+            min_length=1, max_length=5, description="drawn in this order; the first is at the bottom")],
+        aoi: AOI,
+        width: Annotated[int, Field(ge=64, le=2048, description="pixels; the height follows the AOI's aspect")] = 768,
+        draw_aoi: Annotated[bool, Field(description="draw the AOI outline on top")] = True,
+        include_server_legend: Annotated[bool, Field(
+            description="also return the server's legend image for each layer (one extra request per layer)")] = False,
+        ctx: Context | None = None,
+    ) -> Annotated[CallToolResult, RenderMapResult]:
+        images: list[ImageContent] = []
+        return await run_tool(st, "render_map", lambda call: RM.render_map_impl(
+            st, call, layers=layers, aoi=aoi, width=width, draw_aoi=draw_aoi,
+            include_server_legend=include_server_legend, progress=_progress_fn(ctx), images=images),
+            row_paths=(), images=images)
 
     # ---------------------------------------------------------------------------------------
     async def _guard(coro: Any) -> str:

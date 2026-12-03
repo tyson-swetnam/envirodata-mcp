@@ -107,24 +107,27 @@ def test_union_or_fail_never_drops_parts():
     assert ei.value.code == "aoi_union_failed" and ei.value.details["failed_parts"] == [1]
 
 
-def test_multipart_after_union_refused_in_m1a():
+def test_multipart_after_union_accepted_per_part():
     far = [[-105.7, 35.0], [-105.6, 35.0], [-105.6, 35.1], [-105.7, 35.1], [-105.7, 35.0]]
-    with pytest.raises(EnviroDataError) as ei:
-        prepare_aoi(aoi({"type": "geojson", "geometry": {"type": "MultiPolygon", "coordinates": [[SQUARE], [far]]}}),
-                    max_area_km2=BIG)
-    assert ei.value.code == "invalid_input" and "M1b" in ei.value.message
+    prep = prepare_aoi(aoi({"type": "geojson", "geometry": {"type": "MultiPolygon",
+                                                            "coordinates": [[SQUARE], [far]]}}), max_area_km2=BIG)
+    assert prep.parts == 2 and prep.method == "per_part" and prep.query_parts == 2
+    assert prep.summary()["may_repeat_across_parts"] is True
     # Overlapping parts merge into one polygon and are accepted.
     near = [[-106.65, 35.05], [-106.5, 35.05], [-106.5, 35.15], [-106.65, 35.15], [-106.65, 35.05]]
     prep = prepare_aoi(aoi({"type": "geojson", "geometry": {"type": "MultiPolygon",
                                                             "coordinates": [[SQUARE], [near]]}}), max_area_km2=BIG)
-    assert prep.parts == 1
+    assert prep.parts == 1 and prep.method == "single"
 
 
-def test_file_and_project_refused():
-    for d in ({"type": "file", "path": "/tmp/x.geojson"}, {"type": "project", "project_id": 1}):
-        with pytest.raises(EnviroDataError) as ei:
-            prepare_aoi(aoi(d), max_area_km2=BIG)
-        assert ei.value.code == "invalid_input" and "not available" in ei.value.message
+def test_file_needs_files_dir_and_project_refused():
+    with pytest.raises(EnviroDataError) as ei:
+        prepare_aoi(aoi({"type": "file", "path": "x.geojson"}), max_area_km2=BIG)
+    assert ei.value.code == "invalid_input" and "ENVIRODATA_FILES_DIR" in ei.value.message
+    assert "ENVIRODATA_FILES_DIR" in ei.value.hint
+    with pytest.raises(EnviroDataError) as ei:
+        prepare_aoi(aoi({"type": "project", "project_id": 1}), max_area_km2=BIG)
+    assert ei.value.code == "invalid_input" and "not available" in ei.value.message
 
 
 def test_caps_vertices_parts_area():

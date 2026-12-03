@@ -1,10 +1,10 @@
 """Result-size budget, enforced after serialization (design §9, §10.1).
 
 The whole serialized result, ``meta`` included, must fit within ``ENVIRODATA_MAX_RESULT_CHARS``.
-Cut order: (1) string cells in rows, cut below their 500 cap; (2) rows, from the end;
-(3) features, from the end; then, as a last resort, any other list from the end. Every cut
-sets ``truncated: true``; the caller's ``finalize`` hook recomputes paging fields such as
-``returned_count`` and ``next_offset``.
+Cut order: (1) string cells in rows (and in GeoJSON Feature ``properties``), cut below their
+500 cap; (2) rows, from the end; (3) features, from the end; then, as a last resort, any
+other list from the end. Every cut sets ``truncated: true``; the caller's ``finalize`` hook
+recomputes paging fields such as ``returned_count`` and ``next_offset``.
 
 ``meta`` is compacted too, because provenance grows with each layer (up to 35 for
 identify_point): before any row is cut, ``meta`` may use at most half the budget (source
@@ -50,10 +50,13 @@ def _lists_at(data: Any, path: Path) -> Iterator[list[Any]]:
 
 
 def _cut_cells(rows: list[Any], cap: int) -> bool:
+    """Cut long string cells of each row; a GeoJSON Feature's cells are its ``properties``."""
     changed = False
     for row in rows:
         if not isinstance(row, dict):
             continue
+        if row.get("type") == "Feature" and isinstance(row.get("properties"), dict):
+            row = row["properties"]
         for k, v in row.items():
             if isinstance(v, str) and len(v) > cap + 24:
                 row[k] = v[:cap] + f"…[truncated {len(v) - cap} chars]"

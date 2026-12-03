@@ -1,15 +1,21 @@
 """AOI input models and local AOI preparation (design §3.4, §9.0).
 
-M1a supports single-part AOIs: ``bbox``, ``geojson`` (Polygon / MultiPolygon / Feature /
-FeatureCollection; points and lines need ``buffer_ft``), ``point`` and ``line``. Parts are
-validated, made valid and unioned (union-or-fail; shapes are never dropped). A MultiPolygon
-after the union is refused until M1b. ``file`` and ``project`` are refused in M1a.
+Variants: ``bbox``, ``geojson`` (Polygon / MultiPolygon / Feature / FeatureCollection; points
+and lines need ``buffer_ft``), ``point``, ``line`` and ``file`` (a local file inside
+``ENVIRODATA_FILES_DIR``; see ``geo/files.py``). Parts are validated, made valid and unioned
+(union-or-fail; shapes are never dropped).
+
+A MultiPolygon after the union (at most 10 parts) is queried either as its convex hull, when
+the hull is at most 1.5x the parts' area and fits the caps (``method="hull"``, a superset), or
+part by part (``method="per_part"``; design §3.4 "Multi-part AOIs"). ``project`` needs an
+account (M2).
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import shapely
@@ -17,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from pyproj import Geod
 from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box, shape
 from shapely.geometry.base import BaseGeometry
+from shapely.geometry.polygon import orient
 
 from ..client.errors import EnviroDataError
 from .axis import check_lonlat, outside_nm_warning, reject_swapped
@@ -24,6 +31,7 @@ from .buffer import MAX_BUFFER_FT, MIN_BUFFER_FT, buffer_feet
 
 MAX_VERTICES = 5000
 MAX_PARTS = 10
+HULL_RATIO = 1.5  # design §3.4: hull area <= 1.5 x the sum of the part areas
 DEFAULT_BUFFER_FT = 1000.0
 _GEOD = Geod(ellps="WGS84")
 
@@ -64,8 +72,12 @@ class LineAOI(BaseModel):
 class FileAOI(BaseModel):
     model_config = ConfigDict(extra="forbid")
     type: Literal["file"]
-    path: str = Field(description="file inside ENVIRODATA_FILES_DIR (available from M1b)")
-    layer: str | None = None
+    path: str = Field(max_length=1000, description=(
+        "file inside ENVIRODATA_FILES_DIR (relative to it, or absolute): .geojson/.json; .zip (shapefile), "
+        ".gpkg, .kml, .kmz with the optional [files] extra"))
+    layer: str | None = Field(None, max_length=255,
+                              description="layer name (multi-layer files) or .shp name inside a .zip")
+    buffer_ft: BufferFt | None = Field(None, description="needed when the file holds points or lines")
 
 
 class ProjectAOI(BaseModel):
@@ -83,30 +95,56 @@ AOI = Annotated[
 @dataclass
 class PreparedAOI:
     kind: str
-    geometry: Polygon  # lon/lat, may contain holes (dropped when encoded)
+    geometry: Polygon | MultiPolygon  # the unioned AOI in lon/lat; may contain holes
     bbox: tuple[float, float, float, float] | None  # set for kind == "bbox"
     area_km2: float
     parts: int = 1
     holes: int = 0
     warnings: list[str] = field(default_factory=list)
     buffer_ft: float | None = None
+    method: str = "single"  # "single" | "hull" | "per_part"
+    # The polygons actually sent, one request ring each: the AOI itself, its hull, or its parts.
+    query_polygons: list[Polygon] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.query_polygons:
+            self.query_polygons = [g for g in getattr(self.geometry, "geoms", [self.geometry])]
+        if len(self.query_polygons) > 1:
+            self.method = "per_part"
+
+    @property
+    def per_part(self) -> bool:
+        return self.method == "per_part"
+
+    @property
+    def query_parts(self) -> int:
+        return len(self.query_polygons)
 
     def summary(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "kind": self.kind,
             "area_km2": round(self.area_km2, 4),
             "parts": self.parts,
-            "method": "single",
-            "superset": False,
+            "method": self.method,
+            "superset": self.method == "hull",
             "simplified": False,
             "buffer_ft": self.buffer_ft,
             "bounds": [round(v, 6) for v in self.geometry.bounds],
         }
+        if self.per_part:
+            d["may_repeat_across_parts"] = True
+        return d
 
 
 def geodesic_area_km2(geom: BaseGeometry) -> float:
-    area, _ = _GEOD.geometry_area_perimeter(geom)
-    return abs(area) / 1e6
+    """Geodesic area; each polygon is oriented first so parts never cancel out."""
+    total = 0.0
+    for g in getattr(geom, "geoms", [geom]):
+        if isinstance(g, Polygon):
+            g = orient(g, sign=1.0)
+        area, _ = _GEOD.geometry_area_perimeter(g)
+        total += abs(area)
+    return total / 1e6
 
 
 # ---- coordinate walking ---------------------------------------------------------------------
@@ -220,19 +258,50 @@ def union_or_fail(parts: list[BaseGeometry]) -> Polygon | MultiPolygon:
     return u
 
 
-def prepare_aoi(aoi: Any, *, max_area_km2: float) -> PreparedAOI:
-    """Validate and convert an AOI model into a single lon/lat polygon. No I/O."""
+def _geojson_geometry(obj: Any, buffer_ft: float | None) -> Polygon | MultiPolygon:
+    """The ``geojson`` variant's checks (also used for file AOIs): ranges, caps, union-or-fail."""
+    geoms = _geometries(obj)
+    all_pairs: list[tuple[float, float]] = []
+    shapes: list[BaseGeometry] = []
+    for g in geoms:
+        t = g["type"]
+        pairs = _pairs(g.get("coordinates"), _DEPTH[t])
+        all_pairs.extend(pairs)
+        if len(all_pairs) > MAX_VERTICES:
+            raise EnviroDataError("aoi_too_large", f"the AOI has more than {MAX_VERTICES} vertices",
+                                  hint="simplify the AOI or use a bbox")
+        if t in ("Point", "MultiPoint", "LineString", "MultiLineString") and buffer_ft is None:
+            raise EnviroDataError("invalid_input", "points and lines need buffer_ft",
+                                  hint="add buffer_ft (feet), or use the point/line AOI types")
+        try:
+            s = shape(g)
+        except Exception:  # noqa: BLE001
+            raise EnviroDataError("invalid_input", "malformed GeoJSON geometry") from None
+        if s.is_empty:
+            raise EnviroDataError("invalid_input", "empty GeoJSON geometry")
+        shapes.append(s)
+    _check_ranges(all_pairs)
+    n_parts = sum(_count_parts(s) for s in shapes)
+    if n_parts > MAX_PARTS:
+        raise EnviroDataError("aoi_too_large", f"the AOI has more than {MAX_PARTS} parts",
+                              hint="merge the parts or use a bbox")
+    polys: list[BaseGeometry] = []
+    for s in shapes:
+        polys.append(buffer_feet(s, buffer_ft) if buffer_ft is not None else s)
+    return union_or_fail(polys)
+
+
+def prepare_aoi(aoi: Any, *, max_area_km2: float, files_dir: Path | None = None,
+                area_cap_for: str = "queries") -> PreparedAOI:
+    """Validate and convert an AOI model into lon/lat polygon(s). File AOIs read a local file."""
     warnings: list[str] = []
     buffer_ft: float | None = None
     bbox_t: tuple[float, float, float, float] | None = None
 
-    if isinstance(aoi, FileAOI):
-        raise EnviroDataError("invalid_input", "file AOIs are not available in this version (they arrive in M1b)",
-                              hint="use a geojson, bbox, point or line AOI")
     if isinstance(aoi, ProjectAOI):
         raise EnviroDataError("invalid_input",
                               "project AOIs are not available in this version (they need an account; M2)",
-                              hint="use a geojson, bbox, point or line AOI")
+                              hint="use a geojson, bbox, point, line or file AOI")
 
     if isinstance(aoi, BboxAOI):
         minx, miny, maxx, maxy = (float(v) for v in aoi.bbox)
@@ -247,14 +316,12 @@ def prepare_aoi(aoi: Any, *, max_area_km2: float) -> PreparedAOI:
         geom: BaseGeometry = box(minx, miny, maxx, maxy)
         kind = "bbox"
         bbox_t = (minx, miny, maxx, maxy)
-        parts = 1
     elif isinstance(aoi, PointAOI):
         reject_swapped([(aoi.lon, aoi.lat)])
         check_lonlat(aoi.lon, aoi.lat)
         buffer_ft = aoi.buffer_ft
         geom = buffer_feet(Point(aoi.lon, aoi.lat), buffer_ft)
         kind = "point"
-        parts = 1
     elif isinstance(aoi, LineAOI):
         pts = _pairs(aoi.coordinates, 1)
         _check_ranges(pts)
@@ -264,66 +331,51 @@ def prepare_aoi(aoi: Any, *, max_area_km2: float) -> PreparedAOI:
         buffer_ft = aoi.buffer_ft
         geom = buffer_feet(line, buffer_ft)
         kind = "line"
-        parts = 1
     elif isinstance(aoi, GeoJSONAOI):
-        geoms = _geometries(aoi.geometry)
-        all_pairs: list[tuple[float, float]] = []
-        shapes: list[BaseGeometry] = []
-        for g in geoms:
-            t = g["type"]
-            pairs = _pairs(g.get("coordinates"), _DEPTH[t])
-            all_pairs.extend(pairs)
-            if len(all_pairs) > MAX_VERTICES:
-                raise EnviroDataError("aoi_too_large", f"the AOI has more than {MAX_VERTICES} vertices",
-                                      hint="simplify the AOI or use a bbox")
-            if t in ("Point", "MultiPoint", "LineString", "MultiLineString") and aoi.buffer_ft is None:
-                raise EnviroDataError("invalid_input", "points and lines need buffer_ft",
-                                      hint="add buffer_ft (feet), or use the point/line AOI types")
-            try:
-                s = shape(g)
-            except Exception:  # noqa: BLE001
-                raise EnviroDataError("invalid_input", "malformed GeoJSON geometry") from None
-            if s.is_empty:
-                raise EnviroDataError("invalid_input", "empty GeoJSON geometry")
-            shapes.append(s)
-        _check_ranges(all_pairs)
-        n_parts = sum(_count_parts(s) for s in shapes)
-        if n_parts > MAX_PARTS:
-            raise EnviroDataError("aoi_too_large", f"the AOI has more than {MAX_PARTS} parts",
-                                  hint="merge the parts or use a bbox")
-        polys: list[BaseGeometry] = []
         buffer_ft = aoi.buffer_ft
-        for s in shapes:
-            if buffer_ft is not None:
-                polys.append(buffer_feet(s, buffer_ft))
-            else:
-                polys.append(s)
-        geom = union_or_fail(polys)
+        geom = _geojson_geometry(aoi.geometry, buffer_ft)
         kind = "geojson"
-        parts = _count_parts(geom)
+    elif isinstance(aoi, FileAOI):
+        from .files import load_file_aoi
+
+        loaded = load_file_aoi(aoi.path, aoi.layer, files_dir, max_features=MAX_VERTICES)
+        warnings.extend(loaded.warnings)
+        buffer_ft = aoi.buffer_ft
+        geom = _geojson_geometry(loaded.geojson, buffer_ft)
+        kind = "file"
     else:  # pragma: no cover - the discriminated union prevents this
         raise EnviroDataError("invalid_input", "unknown AOI type")
 
-    if kind != "geojson":
+    if kind not in ("geojson", "file"):
         geom = union_or_fail([geom])
-    if isinstance(geom, MultiPolygon):
-        if len(geom.geoms) == 1:
-            geom = geom.geoms[0]
-        else:
-            raise EnviroDataError(
-                "invalid_input",
-                f"the AOI has {len(geom.geoms)} separate parts after merging; multi-part AOIs arrive in M1b",
-                hint="send one polygon (for example the parts' convex hull or a bbox), or query each part",
-            )
-    assert isinstance(geom, Polygon)
-    area = geodesic_area_km2(geom)
+    polys = [g for g in getattr(geom, "geoms", [geom]) if isinstance(g, Polygon)]
+    if len(polys) > MAX_PARTS:
+        raise EnviroDataError("aoi_too_large", f"the AOI has more than {MAX_PARTS} parts after merging",
+                              hint="merge the parts or use a bbox")
+    final: Polygon | MultiPolygon = polys[0] if len(polys) == 1 else MultiPolygon(polys)
+    area = geodesic_area_km2(final)
     if area > max_area_km2:
         raise EnviroDataError(
-            "aoi_too_large", f"the AOI is {area:,.0f} km²; the limit for queries is {max_area_km2:,.0f} km²",
+            "aoi_too_large", f"the AOI is {area:,.0f} km²; the limit for {area_cap_for} is {max_area_km2:,.0f} km²",
             details={"area_km2": round(area, 1), "limit_km2": max_area_km2},
         )
-    w = outside_nm_warning(geom.bounds)
+    w = outside_nm_warning(final.bounds)
     if w:
         warnings.append(w)
-    return PreparedAOI(kind=kind, geometry=geom, bbox=bbox_t, area_km2=area, parts=parts,
-                       holes=len(geom.interiors), warnings=warnings, buffer_ft=buffer_ft)
+    method = "single"
+    query: list[Polygon] = [polys[0]] if len(polys) == 1 else list(polys)
+    if len(polys) > 1:
+        hull = final.convex_hull
+        hull_area = geodesic_area_km2(hull) if isinstance(hull, Polygon) else math.inf
+        if isinstance(hull, Polygon) and hull_area <= HULL_RATIO * area and hull_area <= max_area_km2:
+            method = "hull"
+            query = [hull]
+            warnings.append(
+                f"the AOI's {len(polys)} parts lie close together, so their convex hull ({hull_area:,.2f} km², "
+                f"vs {area:,.2f} km² for the parts) is queried as one area; results are a superset of the parts"
+            )
+        else:
+            method = "per_part"
+    holes = sum(len(p.interiors) for p in polys)
+    return PreparedAOI(kind=kind, geometry=final, bbox=bbox_t, area_km2=area, parts=len(polys), holes=holes,
+                       warnings=warnings, buffer_ft=buffer_ft, method=method, query_polygons=query)

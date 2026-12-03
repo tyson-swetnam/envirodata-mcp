@@ -75,7 +75,15 @@ GUIDE_MD = """# Querying EnviroData-NM with this server
 - "List or count features of one layer": `query_features` (`limit=0` gives only the count).
 - Distinct values for building filters: `get_field_values`.
 - Place name to coordinates, or parse "35°05'N 106°39'W": `geocode_place`.
-- Whole statewide file: `download_layer` (returns a link).
+- A picture of up to 5 layers over an area: `render_map` (PNG, server default styles, no basemap).
+- Whole statewide file: `download_layer` returns the official link; with `mode="save"` (only when the
+  user explicitly asks) it saves the file to the user's download folder.
+
+**Saving files** (`download_layer`, `mode="save"`): one file per call, at most 10 saves per hour on this
+computer (every attempt that reaches the site counts), and at most `max_mb` (default and upper bound:
+`ENVIRODATA_MAX_DOWNLOAD_MB`). Files are never overwritten (`-1`, `-2`, … is added) and each gets a
+`<file>.provenance.json` sidecar with the source, retrieval time, SHA-256 and terms. Saved files are for
+the user's own use and must not be redistributed.
 
 **Blocked downloads**: some layers' downloads are disabled by the site. `get_layer_info` shows
 `downloadable: false` and a `blocked_reason`, and `download_layer` fails with `download_blocked`.
@@ -84,11 +92,19 @@ For those data, contact nhnm@unm.edu or the original data owner named in the lay
 **Coordinates** are always lon,lat (GeoJSON order). Input that looks like lat,lon inside New Mexico
 is rejected, never swapped silently.
 
-**AOIs** (M1a): `bbox`, `point` (+ `buffer_ft`, default 1000), `line` (+ `buffer_ft`), and `geojson`
-Polygon/MultiPolygon/Feature/FeatureCollection (points and lines need `buffer_ft`). The parts must
-merge into one polygon; multi-part AOIs arrive in M1b. Holes are dropped (results are then a
-superset). Very detailed AOIs are simplified and expanded outward to fit the site's URL limit; the
-result reports `simplified` and `tolerance_m`.
+**AOIs**: `bbox`, `point` (+ `buffer_ft`, default 1000), `line` (+ `buffer_ft`), `geojson`
+Polygon/MultiPolygon/Feature/FeatureCollection (points and lines need `buffer_ft`), and `file`: a
+local file inside `ENVIRODATA_FILES_DIR` (.geojson/.json; .zip shapefile, .gpkg, .kml and .kmz with
+the optional `[files]` extra). Holes are dropped (results are then a superset). Very detailed AOIs
+are simplified and expanded outward to fit the site's URL limit; the result reports `simplified` and
+`tolerance_m`.
+
+**Multi-part AOIs** (up to 10 separate parts): when the parts lie close together their convex hull
+is queried as one area (`aoi.method: "hull"`, a superset). Otherwise each part is queried on its own
+(`aoi.method: "per_part"`): `query_features` pages with `cursor`/`next_cursor` instead of
+`offset`, rows carry `aoi_part`, and a feature crossing two parts can appear once per part.
+`total_count_by_part` is exact; `total_count` is the exact union when the parts hold at most 10,000
+features in total, otherwise an upper bound (see `count_exactness`).
 
 **Filters**: `{field, operator, value}` with operators equals, notEquals, contains, notContains,
 greaterThan, greaterOrEqual, lessThan, lessOrEqual, blank, notBlank. Field names may be raw column
@@ -101,12 +117,26 @@ reduce the count.
 alias, with a warning). By default `query_features` returns the layer's display columns (or, when the
 site sends no subset, the first 15 columns); ask for others with `fields`. Paging: `offset` and `next_offset`.
 
+**Geometry** (`query_features`, `limit` at most 100): `geometry="summary"` adds `geometry_summary`
+`{bbox, area_km2, vertex_count}` to each row (area is geodesic for polygons and null for points and
+lines); `geometry="full"` returns the page as a GeoJSON FeatureCollection (lon/lat, 5 decimals) within
+a vertex budget (`geometry_info.vertex_budget`: at most 5,000, less when the result-size budget is
+smaller), simplified when needed (`geometry_info.simplified`, `tolerance_m`). If even that does not
+fit, summaries are returned with a hint to use `download_layer`. Rows the site has no geometry for
+get `null`.
+
 **Limits**: about 1 request per second (shared by all local server processes), a request budget per
 tool call, and a result-size budget; cut results say `truncated: true`.
 
-**Legends**: `get_layer_info` returns the web map's UI symbology as text. Server-rendered map
-images (M1b `render_map`) use the server's default style, which differs; some layers (counties,
-roads) are invisible there.
+**Legends and map images**: `get_layer_info` returns the web map's UI symbology as text.
+`render_map` images use the server's default style, which differs, so the UI legend does not apply
+to them. Layers are drawn in the order given (the first at the bottom) on white, with the AOI
+outline in magenta; the map covers the AOI bounds plus 5% and the height follows the AOI's aspect.
+Some layers (counties, roads) are invisible in the server style and are listed in
+`invisible_layers`; any other fully transparent layer is listed in `no_visible_features` (an empty
+view and an unstyled layer look the same). `include_server_legend=true` adds the server's own
+legend images (tall ones are cropped: `legend_truncated`); for invisible layers that legend shows
+a swatch that does not appear in the map.
 
 **Absence of evidence is not evidence of absence.** No records found means only that the layer has
 no record here; layers can be incomplete or out of date.

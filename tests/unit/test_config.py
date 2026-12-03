@@ -118,7 +118,7 @@ def test_startup_report_lists_flag_sources(env):
     assert "hidden tables: on (process env)" in rep
     assert "testing mode: off (default)" in rep
     assert "catalog disk cache: off (default)" in rep
-    assert "tier public: on" in rep
+    assert "tier public: on" in rep and "M1a" not in rep
 
 
 def test_process_env_credentials(env):

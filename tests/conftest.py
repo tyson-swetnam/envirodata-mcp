@@ -51,7 +51,9 @@ def fixture_json(name: str) -> Any:
 
 @pytest.fixture
 def env(tmp_path) -> dict[str, str]:
-    return {"HOME": str(tmp_path / "home"), "ENVIRODATA_CACHE_DIR": str(tmp_path / "cache")}
+    # Every directory the server may write to is inside tmp_path (Path.home() ignores this dict).
+    return {"HOME": str(tmp_path / "home"), "ENVIRODATA_CACHE_DIR": str(tmp_path / "cache"),
+            "ENVIRODATA_DOWNLOAD_DIR": str(tmp_path / "downloads")}
 
 
 @pytest.fixture
