@@ -703,3 +703,36 @@ These came from a final pass that compared the saved pages with this report.
 - **CORS.** `/ogc/layers` sends no CORS headers even when an `Origin` is sent. That does not affect a server-side MCP client.
 - **Explore JS `ogc_wfs` branch.** The map code can request WFS as JSON, which the server rejects, but no current layer uses that type, so the bug never shows.
 - **Map tools are client-side.** Drawing (point, line, polygon, rectangle, circle, freehand, text), buffers, measurement, CSV and Shapefile export of attribute tables, and share links (`/explore/?map=<uuid>`) all run in the browser. Only the data calls behind them matter for the MCP server.
+
+---
+
+## Addendum: M1a verification results (observed 2026-12-02)
+
+About 35 public requests, made one per second without logging in. Test layer: `air_facilities_major_title_v`, which has 136 features statewide.
+
+| # | Question | Result |
+|---|---|---|
+| 1 | `order_by`: raw column name or alias? | **Both work.** `order_by=county` and `order_by=County` give the same order. The response echoes `order_by` and `order_dir`; when no order is sent the echo is `null`/`asc`. |
+| 2 | `/ogc/identify` with several layers | Works. Response: `{"results": {<table>: [props]}}`. **Properties use raw column names, not aliases.** A layer with no hits is **left out** of `results`; a call with no hits at all returns `{"results": {}}`. |
+| 3 | Placename `bbox` axis order | `[minLon, minLat, maxLon, maxLat]`. For a point feature the box has zero size. Results are grouped by feature class: `{groups:[{name, items:[{id, search, name, class, county, lon, lat, bbox}]}]}`. |
+| 4 | `aoi_coordinates` with a hole | **A nested ring list `[outer, hole]` makes the server ignore the AOI completely without saying so**: it returned 136, the statewide total. The outer ring alone returned 43, and the hole alone 14. Send a single outer ring only, and validate it locally: a malformed AOI is silently ignored, just like a malformed filter. |
+| 5 | Largest request line | gunicorn's `limit_request_line` is **4,094**. A 4,011-byte line returned 200. A 4,131-byte line returned **400 `text/html`** with the body "Request Line is too large (4131 &gt; 4094)". Keep the local budget at 4,000 bytes. |
+| 6 | `ids_only` | **It obeys `limit`.** With `limit=5` it returned 5 ids and `truncated:true`. Without `limit` it returned 100 ids and `truncated:true`, out of 5,054 rows in that bbox. So it gives no full union count: page through it, or rely on per-part `total_count`. |
+| 7 | Filters | Each case was checked against the matching total. `equals` Lea = 26 and `equals` Eddy = 24. An **OR** group of Lea and Eddy = **50**. `contains` "Ed" = 24. `greaterThan` on `objectid` = 135, whether the value is sent as a number or a string. `blank` with `value:null` = 0. `notBlank` with `value` left out or `""` = 136. **A display alias works as the field name** (`County` = 26). |
+| 8 | `/values` with `bbox` or `aoi_coordinates` | **Both filter correctly.** A box over Lea and Eddy returned `["Eddy","Lea"]`, against 22 counties statewide. |
+| 9 | Hidden table `epa_air_now_monitor_sites` | Queryable. `total_count` is 1,512, with 42 columns. |
+| 10 | `column_aliases` structure | A dict mapping **raw name to alias**, for example `{"ai_name":"Facility Name","county":"County",...}`. It also contains `"geometry":"geometry"` and `"id":"edb_id"`. `display_columns` is a list parallel to `columns`, where `id` and `mvt_id` keep their raw names. **Rows are keyed by `display_columns`.** |
+| 11 | `/ogc/geometry` encoding (M1b check) | **GeoJSON geometry objects in EPSG:4326, lon/lat**, with 7 decimal places. Polygon layers return a MultiPolygon. `id` matches the attribute row `id`, for example county 16. |
+
+## Addendum: M1b verification results (observed 2026-12-02)
+
+There were 15 public GET requests, sent one per second without logging in. Response bodies were not kept, only their status, headers, size and image dimensions.
+
+| # | Question | Result |
+|---|---|---|
+| 12a | GetMap at a non-square size | **The size is honoured.** A 768×155 request (bbox -109,34 to -103,35, height from the aspect formula) returned a 768×155 RGBA PNG. A 512×764 request (bbox -104.9,31.9 to -102.9,34.4) returned 512×764. `nm_geology` at 768×155 returned a 216 KB image. Each responded in under 0.6 s. |
+| 12b | GetMap of an empty view and of an invisible layer | **Pixels cannot tell them apart.** A tiny box with no facilities returned a fully transparent 256×320 PNG of 398 bytes. `nm_counties_counties` over a populated box was also fully transparent (541 bytes). Both had 0 non-transparent pixels. |
+| 12c | GetMap with an inverted bbox (min > max) | **HTTP 500 `text/html`** (the Flask error page), not an OGC exception. Bounds must be validated locally. |
+| 12d | GetLegendGraphic (`SLD_VERSION=1.1.0`, `STYLE=default`) | Returns a 200 `image/png`. `air_facilities_major_title_v` gave 76×20. **`nm_geology` gave 70×2662** (one swatch per geologic unit), so legend images need a size cap. `nm_counties_counties` returns a visible 76×20 swatch **although its map image is invisible**, so for invisible layers the legend is misleading. |
+| 12e | Download response headers (layer 37: geojson, shp, gpkg, kml) | Each returned 200 with `Content-Disposition: attachment; filename=<table>.<ext>` (shp gives `<table>.zip`) and a `Content-Length`. There was no `Accept-Ranges` header in these responses, and no `Content-Encoding`. Content types: `application/json`, `application/zip`, `application/geopackage+sqlite3`, `application/vnd.google-earth.kml+xml; charset=utf-8`. Magic bytes match each format (`{`, `PK\x03\x04`, `SQLite format 3`, `<?xml`). Sizes were 62–136 KB, and each export took 0.1–0.4 s for this 136-feature layer. |
+| 12f | Blocked download (298) | 403 `text/html`, 124 bytes. It has no `Content-Disposition` header. |
