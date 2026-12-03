@@ -8,10 +8,12 @@ screen the New Mexico environmental map layers of
   features, images or files are cached or mirrored; only layer metadata is held in memory.
 - **Polite client.** About 1 request per second, shared by every local server process, a request budget per
   tool call, retries only for safe requests, and a descriptive User-Agent.
-- **Read-only on the site.** This version covers milestones **M1a and M1b**: the 10 public tools listed below
+- **Read-only on the site.** This version covers milestones **M1a, M1b and M2**: the 10 public tools listed below
   (M1a's nine core tools plus `render_map`, with geometry output, multi-part and file AOIs and save-mode downloads
-  added in M1b). No account is needed. The only local write is `download_layer(mode="save")`, which writes into
-  `ENVIRODATA_DOWNLOAD_DIR`, and only when explicitly asked.
+  added in M1b), `whoami`, and, with an EnviroData-NM account configured, five read-only account tools (M2). No
+  account is needed for the public tools, and nothing is ever written to the site. The only local writes are
+  `download_layer(mode="save")` and `download_project_file`, which write into `ENVIRODATA_DOWNLOAD_DIR`, and only
+  when explicitly asked.
 
 The design is in [`docs/mcp-design.md`](docs/mcp-design.md); site facts are in
 [`docs/evaluation.md`](docs/evaluation.md) and [`docs/evaluation-authenticated.md`](docs/evaluation-authenticated.md).
@@ -90,13 +92,13 @@ Every flag is read **only from the process environment** (the client's `env` blo
 | `ENVIRODATA_MAX_RESULT_CHARS` | `20000` | Size budget for each result (5,000–60,000), counting the structured content and its text copy together (each copy gets half). |
 | `ENVIRODATA_MAX_QUERY_AOI_KM2` | `25000` | Largest AOI accepted by query tools. |
 | `ENVIRODATA_FILES_DIR` | unset | The only folder `file` AOIs are read from (symlinks resolved; nothing outside it). Unset turns file AOIs off. Files are at most 25 MB; archives at most 1,000 entries and 200 MB uncompressed, read in place, never extracted. Formats other than GeoJSON need the `[files]` extra. |
-| `ENVIRODATA_DOWNLOAD_DIR` | `~/EnviroData-NM/downloads` | The only folder files are written to (`download_layer` with `mode="save"`). Created with mode 0700 on the first save. Its real path is resolved when the server starts; if it later resolves elsewhere (for example a re-pointed symlink), saving is refused. |
+| `ENVIRODATA_DOWNLOAD_DIR` | `~/EnviroData-NM/downloads` | The only folder files are written to (`download_layer` with `mode="save"`, and `download_project_file`; both share the save quota). Created with mode 0700 on the first save. Its real path is resolved when the server starts; if it later resolves elsewhere (for example a re-pointed symlink), saving is refused. |
 | `ENVIRODATA_MAX_DOWNLOAD_MB` | `100` | Default and upper bound for `max_mb` (hard ceiling 1024). |
 | `ENVIRODATA_CACHE_DIR` | `~/.cache/envirodata-mcp` | Holds the shared throttle timestamp and the shared save quota (timestamps only), and the catalog, if enabled. |
 | `ENVIRODATA_CATALOG_DISK_CACHE` | `0` | `1` persists layer **metadata** to the cache dir (mode 0600). Off by default. |
 | `ENVIRODATA_ENABLE_HIDDEN_TABLES` | `0` | `1` exposes 9 OGC tables the web map hides. No tool argument can do this. |
 | `ENVIRODATA_LOG_LEVEL` | `INFO` | Our own loggers only; httpx/httpcore are always WARNING. |
-| `ENVIRODATA_ENV_FILE` | unset | Absolute path to a credentials file (see `.env.example`); mode 0600, owned by you. Only `ENVIRODATA_USERNAME`/`ENVIRODATA_PASSWORD` are read. Credentials are not used before M2. |
+| `ENVIRODATA_ENV_FILE` | unset | Absolute path to a credentials file (see `.env.example`); mode 0600, owned by you. Only `ENVIRODATA_USERNAME`/`ENVIRODATA_PASSWORD` are read. Turns on the account tools (see [Account tools](#account-tools-m2)). |
 | `ENVIRODATA_TESTING` / `ENVIRODATA_BASE_URL` | `0` / unset | Testing mode: point the client at another **https** origin. Credentials are never loaded in testing mode. |
 
 Reserved for later milestones: `ENVIRODATA_ENABLE_WRITES`, `ENVIRODATA_ENABLE_PROJECT_WRITES`,
@@ -105,9 +107,9 @@ Reserved for later milestones: `ENVIRODATA_ENABLE_WRITES`, `ENVIRODATA_ENABLE_PR
 
 ## Tools
 
-All tools are read-only on the site (`readOnlyHint`, `openWorldHint`) and return structured output; the only
-local write is `download_layer` with `mode="save"`, into `ENVIRODATA_DOWNLOAD_DIR`. Coordinates are
-always **lon,lat**.
+All tools are read-only on the site (`openWorldHint`) and return structured output; the only local writes are
+`download_layer` with `mode="save"` and `download_project_file`, into `ENVIRODATA_DOWNLOAD_DIR` (these two are not
+marked `readOnlyHint`, so clients that honour annotations ask first). Coordinates are always **lon,lat**.
 
 | Tool | Purpose |
 |---|---|
@@ -125,7 +127,8 @@ always **lon,lat**.
 AOIs: `bbox`, `point` (+`buffer_ft`, default 1000), `line` (+`buffer_ft`), `geojson`
 (Polygon/MultiPolygon/Feature/FeatureCollection; points and lines need `buffer_ft`) and `file` (a file inside
 `ENVIRODATA_FILES_DIR`, at most 25 MB: `.geojson`/`.json`; `.zip` shapefiles, `.gpkg`, `.kml` and `.kmz` need the
-optional `[files]` extra, `uv pip install -e '.[files]'`). Holes are dropped (superset, with a warning) and very
+optional `[files]` extra, `uv pip install -e '.[files]'`), plus `project` with an account (see
+[Account tools](#account-tools-m2)). Holes are dropped (superset, with a warning) and very
 detailed AOIs are simplified and expanded outward to fit the site's URL limit. An AOI of up to 10 separate parts is
 queried as the parts' convex hull when they lie close together, otherwise part by part: `query_features` then pages
 with `cursor`/`next_cursor` and reports `total_count_by_part` and `count_exactness`.
@@ -136,6 +139,58 @@ interstate highways, are drawn with 0 opacity by the server and never show; they
 `invisible_layers`. Any other blank layer is listed in `no_visible_features`: the view may be empty or the layer
 unstyled, and pixels cannot tell which. The server's own legend images (`include_server_legend`) are cropped to
 1,024 px a side, and an invisible layer's legend swatch does not appear in the map.
+
+### Account tools (M2)
+
+With an EnviroData-NM account configured, five more tools are registered. They are **read-only toward the site**:
+they log in (`POST /auth/login`, lazily, on the first account call), send only GETs, and log out on shutdown
+(`POST /auth/logout`). Nothing is created, changed or deleted on the site; the write tools of later milestones are
+not part of this version whatever the flags say.
+
+| Tool | Purpose |
+|---|---|
+| `whoami` | Always registered. Whether an account is configured and logged in (`check=true` probes the session live), the account's `user_id` and roles, and which tool tiers are on. Never returns the username or email. |
+| `list_projects` | Your projects, with live progress for any still processing. Projects shared with you may be missing. |
+| `get_project` | One project: status, `can_edit`, AOI summary or simplified GeoJSON, revisions, and files by file id. Never returns download URLs. |
+| `download_project_file` | Save one project file (PDF report, Shapefile zip, KMZ, attached CSV or document) into `ENVIRODATA_DOWNLOAD_DIR`, with a `<file>.provenance.json` sidecar (ids, checksum, terms; no user identity). The site's link is used only if it stays on the site under `/projects/<project_id>/` (an interim rule until the link pattern is known); redirects are not followed. PDF, zip and KMZ content is checked by its magic bytes and CSV must be text; uploaded documents are saved with a warning that their content was not verified. Same no-overwrite rules, `max_mb` cap and 10-saves-per-hour quota (shared with `download_layer`). |
+| `list_report_templates` | Report templates you can run (`scope="usable"`) or your own (`scope="own"`). |
+| `list_saved_maps` | Your saved map views, with share links built locally. |
+
+With an account, the query tools (`query_features`, `get_field_values`, `summarize_area`, `render_map`) also
+accept a project AOI, `{"type": "project", "project_id": N}`: the AOI of the project's latest revision, read
+with your account (one extra request); the layer queries themselves stay anonymous. `get_saved_map` retries a
+share link once with your account if the site redirects the anonymous request to its login page.
+
+The account shapes are inferred from the site's JavaScript (the test account has no projects or saved maps), so
+list items that cannot be read are skipped and counted in `skipped_items`, with a warning, rather than failing the
+call. Project file links are accepted only under the narrow interim rule described in the design (§3.1, row 21);
+a link outside it gives `unsafe_url` and nothing is downloaded.
+
+**Credentials.** No tool accepts credentials and there is no login tool. Put `ENVIRODATA_USERNAME` and
+`ENVIRODATA_PASSWORD` in a dotenv file outside any repository, make it private, and name it by **absolute path** in
+the client's `env` block:
+
+```bash
+chmod 600 /absolute/path/to/envirodata.env
+```
+
+```json
+"env": { "ENVIRODATA_ENV_FILE": "/absolute/path/to/envirodata.env" }
+```
+
+The file is refused (and the account tools stay off, with an error on stderr) if it is group- or world-readable,
+not a regular file, or not owned by you. Only the two credential keys are read from it. The two variables may
+instead be set in the process environment. There is no `./.env` default. **Testing mode**
+(`ENVIRODATA_TESTING=1`) never loads credentials and does not register the account tools.
+
+**Privacy.** Public tools always use an anonymous connection, even when an account is configured. Account results
+pass a PII scrubber: other people appear only as `[user-N]` placeholders and you as `you`, email addresses are
+redacted, and project titles, descriptions, file, template and map names are returned under `untrusted_text`.
+The username, email, password and session cookie are never logged or returned. A failed login gives `auth_failed`
+without detail; logins are spaced at least 60 s apart and, after 3 credential failures (or 5 login attempts in a
+row without a success, for example while the site is down), the account tools stay off until the server restarts,
+so the account cannot be locked out. Logging in, re-logging in after an expired session and the session check
+count toward the calling tool's request budget and appear in `meta.requests`.
 
 Resources: `envirodata://catalog/layers`, `envirodata://catalog/groups`, `envirodata://layer/{id_or_name}`,
 `envirodata://site/terms`, `envirodata://site/about`, `envirodata://guide/querying`.
@@ -148,6 +203,10 @@ Resources: `envirodata://catalog/layers`, `envirodata://catalog/groups`, `enviro
 - `ENVIRODATA_LIVE=1 uv run pytest -m live tests/live` runs the opt-in live smoke tests. They share one
   server, so the catalog is built once: about 40 public requests in total at 1 req/s. Run them only with
   the site operators' tolerance in mind.
+- `ENVIRODATA_LIVE=1 ENVIRODATA_LIVE_AUTH=1 ENVIRODATA_ENV_FILE=/absolute/path/to/envirodata.env uv run pytest -m live
+  tests/live/test_live_account.py` runs the M2 account check (about 12 read-only requests and a 61 s pause
+  between the two logins): login, re-login, the account tools, logout, and a scan of every tool result and of
+  stderr for the username, email addresses and the session cookie.
 
 ## Catalog script
 

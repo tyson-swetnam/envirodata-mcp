@@ -22,7 +22,7 @@ from ..catalog.search import search
 from ..catalog.store import Catalog, LayerRecord
 from ..client.errors import BudgetExhausted, EnviroDataError
 from ..client.http import request_line_length
-from ..geo.aoi import FileAOI, PreparedAOI, prepare_aoi
+from ..geo.aoi import FileAOI, PreparedAOI, ProjectAOI, prepare_aoi
 from ..geo.axis import check_lonlat, outside_nm_warning, reject_swapped
 from ..geo.buffer import FT_TO_M, buffer_feet
 from ..geo.coords import parse_coordinates
@@ -70,6 +70,7 @@ from ..safety.sanitize import (
     sanitize_row,
     sanitize_text,
 )
+from .account import SAVED_MAP_SESSION_NOTE, prepare_project_aoi, project_aoi_requests, require_project_aoi_account
 from .common import AppState, Progress, layer_brief, require_queryable
 from .download import save_layer
 from .geometry import (
@@ -144,8 +145,11 @@ def _attr_path(rec: LayerRecord) -> str:
 async def prepare_aoi_for(state: AppState, aoi: Any, *, max_area_km2: float | None = None,
                           area_cap_for: str = "queries") -> PreparedAOI:
     """``prepare_aoi`` with the configured caps (the query area cap unless ``max_area_km2`` is
-    given); file AOIs are read in a worker thread."""
+    given); file AOIs are read in a worker thread. A ``project`` AOI is resolved with the account
+    (one ``/projects/{id}/detail`` request, counted in the call's budget; design §3.4, §6)."""
     cap = state.settings.max_query_aoi_km2 if max_area_km2 is None else max_area_km2
+    if isinstance(aoi, ProjectAOI):
+        return await prepare_project_aoi(state, aoi.project_id, max_area_km2=cap, area_cap_for=area_cap_for)
     fn = partial(prepare_aoi, aoi, max_area_km2=cap, files_dir=state.settings.files_dir,
                  area_cap_for=area_cap_for)
     if isinstance(aoi, FileAOI):
@@ -398,6 +402,48 @@ def _unknown_field(name: str, fi: FieldInfo, what: str = "field") -> EnviroDataE
 # ---------------------------------------------------------------------------------------------
 # query_features
 # ---------------------------------------------------------------------------------------------
+def _aoi_paging(call: CallContext, prep: PreparedAOI | None, cursor: str | None, offset: int) -> Any:
+    """Emit the AOI's warnings and check cursor / offset against how the AOI is queried."""
+    if prep:
+        for w in prep.warnings:
+            call.warn(w)
+    per_part = prep is not None and prep.per_part
+    if cursor is not None and not per_part:
+        raise EnviroDataError("invalid_input", "cursor applies only to multi-part AOIs that are queried part by part",
+                              hint="page with offset (next_offset) for this query")
+    if per_part and offset:
+        raise EnviroDataError("invalid_input", "offset is not used for multi-part AOIs queried part by part",
+                              hint="page with cursor: pass next_cursor from the previous page")
+    return decode_cursor(cursor, prep.query_parts) if (cursor is not None and prep is not None) else None
+
+
+def _resolve_query_fields(
+    fi: FieldInfo, flt: list[tuple[str, str, Any]], fields: list[str] | None, order_by: str | None,
+) -> tuple[list[tuple[str, str, Any]], list[str] | None, str | None]:
+    """Resolve filter, selected and order_by field names to the layer's raw names."""
+    resolved: list[tuple[str, str, Any]] = []
+    for name, op, val in flt:
+        raw = fi.resolve(name)
+        if raw is None:
+            raise _unknown_field(name, fi, "filter field")
+        resolved.append((raw, op, val))
+    sel_raw: list[str] | None = None
+    if fields:
+        sel_raw = []
+        for name in fields:
+            raw = fi.resolve(name)
+            if raw is None:
+                raise _unknown_field(name, fi)
+            if raw not in sel_raw:
+                sel_raw.append(raw)
+    order_raw: str | None = None
+    if order_by:
+        order_raw = fi.resolve(order_by)
+        if order_raw is None:
+            raise _unknown_field(order_by, fi, "order_by field")
+    return resolved, sel_raw, order_raw
+
+
 async def query_features_impl(
     state: AppState, call: CallContext, *, layer: int | str, aoi: Any, filters: list[Filter] | None,
     logic: str, fields: list[str] | None, order_by: str | None, order_dir: str, limit: int, offset: int,
@@ -410,18 +456,13 @@ async def query_features_impl(
     if fields is not None and len(fields) > MAX_FIELDS:
         raise EnviroDataError("invalid_input", f"at most {MAX_FIELDS} fields may be requested")
     flt = validate_filter_values(filters or [])
-    prep = await prepare_aoi_for(state, aoi) if aoi is not None else None
-    if prep:
-        for w in prep.warnings:
-            call.warn(w)
-    per_part = prep is not None and prep.per_part
-    if cursor is not None and not per_part:
-        raise EnviroDataError("invalid_input", "cursor applies only to multi-part AOIs that are queried part by part",
-                              hint="page with offset (next_offset) for this query")
-    if per_part and offset:
-        raise EnviroDataError("invalid_input", "offset is not used for multi-part AOIs queried part by part",
-                              hint="page with cursor: pass next_cursor from the previous page")
-    cur = decode_cursor(cursor, prep.query_parts) if (cursor is not None and prep is not None) else None
+    # A project AOI needs account requests (a login, GET /projects/{id}/detail): it is resolved
+    # only after every check that needs no account request (design §10.4).
+    project = isinstance(aoi, ProjectAOI)
+    if project:
+        require_project_aoi_account(state)
+    prep = await prepare_aoi_for(state, aoi) if (aoi is not None and not project) else None
+    cur = _aoi_paging(call, prep, cursor, offset) if not project else None
 
     cat = await state.get_catalog(call, progress)
     rec = cat.resolve(layer)
@@ -431,10 +472,12 @@ async def query_features_impl(
     fi_cached = state.fields.cached(rec.name)
     probe = needs_fields and fi_cached is None
     # Per part: one request for rows/count and at most one ids_only request for the union count;
-    # plus the geometry batches for the page's ids (design §9.1).
-    n_req = 2 * prep.query_parts if (prep is not None and per_part) else 1
+    # plus the geometry batches for the page's ids (design §9.1). A project AOI's part count is
+    # known only after its detail request, so its first estimate counts one part.
+    n_req = 2 * prep.query_parts if (prep is not None and prep.per_part) else 1
     n_req += geometry_requests(geometry, limit)
-    call.budget.check_estimate(n_req + (1 if probe else 0), what="this query")
+    call.budget.check_estimate(n_req + (1 if probe else 0) + (project_aoi_requests(state) if project else 0),
+                               what="this query")
 
     fi: FieldInfo | None = fi_cached
     if probe:
@@ -444,23 +487,14 @@ async def query_features_impl(
     order_raw: str | None = None
     if needs_fields:
         assert fi is not None
-        for name, op, val in flt:
-            raw = fi.resolve(name)
-            if raw is None:
-                raise _unknown_field(name, fi, "filter field")
-            resolved.append((raw, op, val))
-        if fields:
-            sel_raw = []
-            for name in fields:
-                raw = fi.resolve(name)
-                if raw is None:
-                    raise _unknown_field(name, fi)
-                if raw not in sel_raw:
-                    sel_raw.append(raw)
-        if order_by:
-            order_raw = fi.resolve(order_by)
-            if order_raw is None:
-                raise _unknown_field(order_by, fi, "order_by field")
+        resolved, sel_raw, order_raw = _resolve_query_fields(fi, flt, fields, order_by)
+
+    if project:
+        prep = await prepare_aoi_for(state, aoi)
+        cur = _aoi_paging(call, prep, cursor, offset)
+        n_req = 2 * prep.query_parts if prep.per_part else 1
+        call.budget.check_estimate(n_req + geometry_requests(geometry, limit), what="this query")
+    per_part = prep is not None and prep.per_part
 
     params: dict[str, Any] = {"limit": max(1, limit), "offset": offset}
     if resolved:
@@ -707,7 +741,12 @@ async def get_field_values_impl(
     state: AppState, call: CallContext, *, layer: int | str, field: str, aoi: Any, limit: int,
     progress: Progress | None = None,
 ) -> FieldValuesResult:
-    prep = await prepare_aoi_for(state, aoi) if aoi is not None else None
+    # A project AOI is resolved (login, GET /projects/{id}/detail) only after the layer and the
+    # field are checked (design §10.4).
+    project = isinstance(aoi, ProjectAOI)
+    if project:
+        require_project_aoi_account(state)
+    prep = await prepare_aoi_for(state, aoi) if (aoi is not None and not project) else None
     if prep:
         for w in prep.warnings:
             call.warn(w)
@@ -716,11 +755,18 @@ async def get_field_values_impl(
     require_queryable(rec)
     probe = state.fields.cached(rec.name) is None
     n = prep.query_parts if prep is not None else 1  # one /values request per AOI part
-    call.budget.check_estimate(n + (1 if probe else 0), what="this lookup")
+    call.budget.check_estimate(n + (1 if probe else 0) + (project_aoi_requests(state) if project else 0),
+                               what="this lookup")
     fi = await state.fields.get(rec.name)
     raw = fi.resolve(field)
     if raw is None:
         raise _unknown_field(field, fi)
+    if project:
+        prep = await prepare_aoi_for(state, aoi)
+        for w in prep.warnings:
+            call.warn(w)
+        n = prep.query_parts
+        call.budget.check_estimate(n, what="this lookup")
     path = f"/ogc/attributes/{rec.name}/values"
     params: dict[str, Any] = {"field": raw}
     check_request_line(path, params, hint="the field name is too long for a URL")
@@ -1173,7 +1219,16 @@ async def get_saved_map_impl(
     uid = parse_uuid(uuid)
     cat = await state.get_catalog(call, progress)
     call.budget.check_estimate(1, what="get_saved_map")
-    payload = await state.client.get_json(f"/projects/api/saved-maps/by-uuid/{uid}")
+    path = f"/projects/api/saved-maps/by-uuid/{uid}"
+    try:
+        payload = await state.client.get_json(path)
+    except EnviroDataError as err:
+        # Design §9.1: anonymous first; if that is redirected to the login page (auth_required)
+        # and an account is configured, the same GET is retried once with the session.
+        if err.code != "auth_required" or state.session is None:
+            raise
+        payload = await state.require_session().get_json(path)
+        call.warn(SAVED_MAP_SESSION_NOTE)
     call.mark_retrieved()
     if not isinstance(payload, dict):
         raise EnviroDataError("upstream_error", "saved-map response is not an object", endpoint_template=SAVED_MAP)

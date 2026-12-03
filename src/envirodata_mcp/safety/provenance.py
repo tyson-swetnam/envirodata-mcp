@@ -44,6 +44,9 @@ class Meta(BaseModel):
     catalog_requests: int = Field(0, description="catalog upkeep requests (outside the per-call budget)")
     elapsed_s: float = 0.0
     warnings: list[str] = Field(default_factory=list)
+    # Account tools (M2) read no layer, so they cite the site endpoint templates they used.
+    endpoints: list[str] = Field(default_factory=list,
+                                 description="site endpoint templates this result was read from (account tools)")
 
 
 def utc_now_iso() -> str:
@@ -78,10 +81,15 @@ class CallContext:
     retrieved_at: str | None = None
     catalog_version: str | None = None
     catalog_fetched_at: str | None = None
+    endpoints: list[str] = field(default_factory=list)
 
     def warn(self, msg: str) -> None:
         if msg not in self.warnings:
             self.warnings.append(msg)
+
+    def add_endpoint(self, template: str) -> None:
+        if template not in self.endpoints:
+            self.endpoints.append(template)
 
     def mark_retrieved(self) -> None:
         self.retrieved_at = utc_now_iso()
@@ -103,4 +111,5 @@ class CallContext:
             catalog_requests=self.budget.catalog_requests if self.budget else 0,
             elapsed_s=round(time.monotonic() - self.started, 3),
             warnings=list(self.warnings),
+            endpoints=list(self.endpoints),
         )

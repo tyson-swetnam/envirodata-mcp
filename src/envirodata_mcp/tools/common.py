@@ -16,6 +16,7 @@ from ..catalog.store import Catalog, CatalogStore, LayerRecord
 from ..client.budget import RequestBudget, budget_scope
 from ..client.errors import EnviroDataError
 from ..client.http import EnviroDataClient
+from ..client.session import SessionManager
 from ..config import Settings
 from ..safety.budget import Path, enforce_result_budget, serialize
 from ..safety.files import DownloadDir
@@ -39,6 +40,17 @@ class AppState:
     downloads: DownloadDir | None = None
     # Created on the first save (it touches ENVIRODATA_CACHE_DIR).
     save_quota: SaveQuota | None = None
+    # The authenticated session (design §3.2): present only when credentials are configured and
+    # testing mode is off. It has its own client and cookie jar; ``client`` above stays anonymous.
+    session: SessionManager | None = None
+
+    def require_session(self) -> SessionManager:
+        """The session for an account tool, or ``auth_required`` / ``auth_failed`` before any I/O."""
+        if self.session is None:
+            raise EnviroDataError("auth_required", "no EnviroData-NM account is configured")
+        if self.session.disabled:
+            raise self.session.disabled_error()
+        return self.session
 
     def get_downloads(self) -> DownloadDir:
         if self.downloads is None:

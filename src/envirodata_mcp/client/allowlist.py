@@ -34,6 +34,8 @@ class Entry:
     milestone: str = "M1a"
     query_check: Callable[[Mapping[str, str]], bool] | None = None
     needs_known_table: bool = False
+    # Row 21 (project file download): the path's project id must equal the requested project_id.
+    project_scoped: bool = False
 
 
 def _q_int(name: str) -> Callable[[Mapping[str, str]], bool]:
@@ -49,8 +51,43 @@ def _q_wms(q: Mapping[str, str]) -> bool:
     return req in ("GetMap", "GetLegendGraphic")
 
 
-def _e(row, method, template, regex, tier, milestone="M1a", query_check=None, table=False) -> Entry:
-    return Entry(row, method, template, re.compile(f"^{regex}$"), tier, milestone, query_check, table)
+def _q_none(q: Mapping[str, str]) -> bool:
+    return not q
+
+
+def _e(row, method, template, regex, tier, milestone="M1a", query_check=None, table=False,
+       project_scoped=False) -> Entry:
+    return Entry(row, method, template, re.compile(f"^{regex}$"), tier, milestone, query_check, table,
+                 project_scoped)
+
+
+# Row 21, the interim rule for project file downloads (design §3.1 row 21, §2.4 "URLs from the
+# server"). The ``File.download_url`` pattern has never been seen (auth §8.1 Q2), so the rule is
+# the narrowest reading of "only paths under /projects/{id}/, where {id} equals the requested
+# project_id, that match no other API template and pass the deny-list" (local choice):
+# - GET only, no query string, 1 to 4 path segments after the project id, each made of
+#   ``[A-Za-z0-9._-]`` and starting with a letter or digit (no trailing slash, no dot segments);
+# - the project id must equal the ``project_id`` the tool was asked for (``check_request``'s
+#   ``project_id``); without one the row never matches;
+# - the path must match no other row of the table, whatever its method (``/projects/{id}/detail``,
+#   ``/projects/{id}/update``), and none of the site's known non-download project endpoints
+#   (auth §4.1-§4.3: ``revise``, ``files/upload``, ``revisions/{n}/requeue``, ``shares``,
+#   ``transfer-ownership``), and no segment may contain an action or account word
+#   (``_PROJECT_FILE_VERBS``): each segment is split into tokens on ``-``, ``_`` and ``.`` and
+#   every token is checked, so compound forms (``transfer-ownership``, ``delete-file``,
+#   ``remove_file``, ``share_users``) are refused too. A file name that happens to contain such a
+#   word is refused as well (the download then has to go through the projects page); the real
+#   ``download_url`` shape will narrow this rule once it is captured (M3);
+# - the deny-list still applies (``/projects/{id}/shares``, ``/projects/{id}/transfer-ownership``).
+_FILE_SEG = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
+_PROJECT_FILE_VERBS = frozenset({
+    "update", "revise", "requeue", "upload", "delete", "remove", "share", "shares", "transfer", "ownership",
+    "owner", "edit", "create", "generate", "status", "detail", "search", "users", "user", "members", "member",
+    "admin",
+})
+_TOKEN_SPLIT = re.compile(r"[-_.]+")
+PROJECT_FILE_TEMPLATE = "/projects/{id}/{file_path}"
+PROJECT_FILE_ROW = 21
 
 
 ENTRIES: tuple[Entry, ...] = (
@@ -76,7 +113,10 @@ ENTRIES: tuple[Entry, ...] = (
     _e(18, "GET", "/explore/api/reports", r"/explore/api/reports", "account", "M2"),
     _e(19, "GET", "/projects/api/reports", r"/projects/api/reports", "account", "M2"),
     _e(20, "GET", "/projects/api/saved-maps", r"/projects/api/saved-maps", "account", "M2"),
-    # Row 21 (project file download) is an interim rule implemented in M2.
+    # Row 21 (project file download): the interim rule above; only with a matching project_id.
+    _e(21, "GET", PROJECT_FILE_TEMPLATE,
+       rf"/projects/{_INT}/(?P<file_path>{_FILE_SEG}(?:/{_FILE_SEG}){{0,3}})", "account", "M2", _q_none,
+       project_scoped=True),
     _e(22, "POST", "/explore/api/reports/{id}/generate", rf"/explore/api/reports/{_INT}/generate", "writes", "M3"),
     _e(23, "POST", "/explore/api/quick-report/generate", r"/explore/api/quick-report/generate", "writes", "M3"),
     _e(24, "GET", "/explore/api/reports/jobs/{job}/status", rf"/explore/api/reports/jobs/{_JOB}/status",
@@ -95,6 +135,7 @@ DENY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^/auth/signup(/.*)?$"),
     re.compile(r"^/auth/profile(/.*)?$"),
     re.compile(r"^/projects/[^/]+/shares(/.*)?$"),
+    re.compile(r"^/projects/[^/]+/transfer-ownership(/.*)?$"),
     re.compile(r"^/admin(/.*)?$"),
     re.compile(r"^/explore/api/external-service-check(/.*)?$"),
 )
@@ -123,6 +164,18 @@ def is_denied(normalized_path: str) -> bool:
     return any(p.match(low) for p in DENY_PATTERNS)
 
 
+def _project_file_path_ok(norm: str, params: Mapping[str, str], project_id: int | None) -> bool:
+    """The extra conditions of row 21 (see ``PROJECT_FILE_TEMPLATE``)."""
+    if project_id is None or isinstance(project_id, bool) or params.get("id") != str(project_id):
+        return False
+    if any(e.pattern.match(norm) for e in ENTRIES if e.row != PROJECT_FILE_ROW):
+        return False
+    for seg in params.get("file_path", "").lower().split("/"):
+        if seg in _PROJECT_FILE_VERBS or any(tok in _PROJECT_FILE_VERBS for tok in _TOKEN_SPLIT.split(seg)):
+            return False
+    return True
+
+
 @dataclass(frozen=True)
 class Match:
     entry: Entry
@@ -140,8 +193,13 @@ def check_request(
     *,
     enabled_tiers: frozenset[str] = frozenset({"public"}),
     known_table: Callable[[str], bool] | None = None,
+    project_id: int | None = None,
 ) -> Match:
-    """Return the matching allowlist entry, or raise ``forbidden_by_policy`` before any I/O."""
+    """Return the matching allowlist entry, or raise ``forbidden_by_policy`` before any I/O.
+
+    ``project_id`` is the project a project file download was requested for; row 21 matches only
+    paths under that project (design §3.1 row 21).
+    """
     method = method.upper()
     norm = normalize_path(path)
     if norm != path:
@@ -152,7 +210,10 @@ def check_request(
             continue
         m = entry.pattern.match(norm)
         if m:
-            match = Match(entry, {k: v for k, v in m.groupdict().items() if v is not None})
+            params = {k: v for k, v in m.groupdict().items() if v is not None}
+            if entry.project_scoped and not _project_file_path_ok(norm, params, project_id):
+                continue
+            match = Match(entry, params)
             break
     if match is None:
         raise EnviroDataError("forbidden_by_policy", "request is not on the allowlist")

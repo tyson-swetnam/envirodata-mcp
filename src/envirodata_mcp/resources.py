@@ -97,7 +97,9 @@ Polygon/MultiPolygon/Feature/FeatureCollection (points and lines need `buffer_ft
 local file inside `ENVIRODATA_FILES_DIR` (.geojson/.json; .zip shapefile, .gpkg, .kml and .kmz with
 the optional `[files]` extra). Holes are dropped (results are then a superset). Very detailed AOIs
 are simplified and expanded outward to fit the site's URL limit; the result reports `simplified` and
-`tolerance_m`.
+`tolerance_m`. With a configured account, `{"type": "project", "project_id": N}` uses the area of
+interest of one of your projects (its latest revision; one extra request); without an account it is
+refused with `invalid_input`.
 
 **Multi-part AOIs** (up to 10 separate parts): when the parts lie close together their convex hull
 is queried as one area (`aoi.method: "hull"`, a superset). Otherwise each part is queried on its own
@@ -137,6 +139,17 @@ Some layers (counties, roads) are invisible in the server style and are listed i
 view and an unstyled layer look the same). `include_server_legend=true` adds the server's own
 legend images (tall ones are cropped: `legend_truncated`); for invisible layers that legend shows
 a swatch that does not appear in the map.
+
+**Account tools** (only when EnviroData-NM credentials are configured; `whoami` shows the status):
+`list_projects`, `get_project` (status, AOI summary or simplified GeoJSON, files by id, revisions),
+`list_report_templates` and `list_saved_maps` (share links are built locally). They only read from the
+site. `download_project_file` saves one of a project's files (by the file id from `get_project`) into
+the download folder with a provenance sidecar, under the same no-overwrite rules and the same
+10-saves-per-hour quota as `download_layer` mode="save"; use it only when the user asks. Project
+titles and descriptions, file names, template names and descriptions, and saved-map names are
+user-written and are returned under `untrusted_text`; other people appear only as `[user-N]`
+placeholders and you as `you`, and email addresses are redacted. The project list may leave out
+projects shared with you.
 
 **Absence of evidence is not evidence of absence.** No records found means only that the layer has
 no record here; layers can be incomplete or out of date.

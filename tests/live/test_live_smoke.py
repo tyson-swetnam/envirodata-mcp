@@ -46,6 +46,8 @@ async def server():
     try:
         yield build_server(settings, state=state)
     finally:
+        if state.session is not None:  # credentials configured: never logged in here, so no logout
+            await state.session.aclose()
         await state.client.aclose()
 
 

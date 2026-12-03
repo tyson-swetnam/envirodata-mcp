@@ -12,7 +12,8 @@ Trust rules (design §2.2):
 - ``ENVIRODATA_BASE_URL`` is honoured only when ``ENVIRODATA_TESTING=1`` is in the process
   environment; testing mode never loads credentials.
 
-Credentials are not used by any M1a tool; the loader exists so its rules are tested now.
+When credentials are configured and testing mode is off, the authenticated read-only tools
+(M2) are registered and the session manager logs in lazily on the first account call.
 """
 
 from __future__ import annotations
@@ -178,7 +179,12 @@ class Settings:
         return self.origin == PRODUCTION_ORIGIN
 
     def tiers(self) -> dict[str, bool]:
-        """Which tool tiers are on. M1a registers the public tier only."""
+        """Which tool tiers the configuration asks for.
+
+        ``account`` registers the authenticated read-only tools (M2). ``writes`` reflects the flag
+        (it needs credentials too), but no write tool is implemented in M2, so nothing is
+        registered for it and the allowlist's write rows stay off.
+        """
         account = self.has_credentials and not self.testing
         return {
             "public": True,
@@ -334,9 +340,11 @@ def startup_report(settings: Settings) -> str:
         f"  testing mode: {'on' if settings.testing else 'off'} ({src.get('ENVIRODATA_TESTING', 'default')})",
         "  tier public: on",
         "  tier account: "
-        + ("credentials configured; account tools arrive in M2" if tiers["account"] else "off")
+        + ("on: credentials configured; account tools on" if tiers["account"]
+           else "off (testing mode)" if settings.testing else "off (no credentials)")
         + f" (credentials: {settings.credentials_source or 'none'})",
-        f"  tier writes: off (not shipped yet; ENVIRODATA_ENABLE_WRITES={'1' if settings.enable_writes else '0'}, "
+        f"  tier writes: off (write tools are not implemented in M2; "
+        f"ENVIRODATA_ENABLE_WRITES={'1' if settings.enable_writes else '0'}, "
         f"{src.get('ENVIRODATA_ENABLE_WRITES', 'default')})",
         f"  tier project writes: not shipped in v1 ({src.get('ENVIRODATA_ENABLE_PROJECT_WRITES', 'default')})",
         f"  hidden tables: {'on' if settings.enable_hidden_tables else 'off'} "

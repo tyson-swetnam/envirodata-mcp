@@ -40,9 +40,12 @@ HINTS: dict[str, str] = {
     "download_blocked": (
         "this layer's download is disabled by the site; contact nhnm@unm.edu or the original data owner"
     ),
-    "auth_required": "this resource needs an EnviroData-NM login, which this server does not offer yet",
-    "auth_failed": "check the configured credentials",
-    "session_expired": "try again later",
+    "auth_required": (
+        "this resource needs an EnviroData-NM login; the user can configure ENVIRODATA_USERNAME and "
+        "ENVIRODATA_PASSWORD in the MCP client settings (call whoami to see the account status)"
+    ),
+    "auth_failed": "the login failed; the user should check the configured credentials (call whoami for status)",
+    "session_expired": "the EnviroData-NM session could not be renewed; try again in a minute",
     "forbidden": "this resource is not available to this client",
     "forbidden_by_policy": "this request is not permitted by the server's safety policy",
     "local_quota_exceeded": "wait and try again later",
@@ -263,7 +266,10 @@ def normalize(
             raise EnviroDataError("upstream_error", "the site returned an error", server_message=smsg,
                                   **common)
         if json_ok and status in (401, 403):
-            raise EnviroDataError("forbidden", "the site refused access to this resource", **common)
+            raise EnviroDataError(
+                "forbidden", "the site refused access to this resource",
+                details={"possible_session_loss": True} if authenticated_route else None, **common
+            )
         if _looks_html(ct, body) or not json_ok:
             code = _HTML_STATUS_CODES.get(status, "upstream_error" if status >= 500 else "bad_request")
             raise EnviroDataError(

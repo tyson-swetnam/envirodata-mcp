@@ -8,7 +8,8 @@ and lines need ``buffer_ft``), ``point``, ``line`` and ``file`` (a local file in
 A MultiPolygon after the union (at most 10 parts) is queried either as its convex hull, when
 the hull is at most 1.5x the parts' area and fits the caps (``method="hull"``, a superset), or
 part by part (``method="per_part"``; design §3.4 "Multi-part AOIs"). ``project`` needs an
-account (M2).
+account: the tools resolve it to the project's GeoJSON first (``tools/account.py``), so
+``prepare_aoi`` itself, which does no I/O, refuses it.
 """
 
 from __future__ import annotations
@@ -83,7 +84,9 @@ class FileAOI(BaseModel):
 class ProjectAOI(BaseModel):
     model_config = ConfigDict(extra="forbid")
     type: Literal["project"]
-    project_id: int = Field(description="project id (authenticated; available from M2)")
+    project_id: int = Field(ge=1, le=999_999_999, description=(
+        "id of one of your EnviroData-NM projects (see list_projects); uses the area of interest of its latest "
+        "revision. Needs a configured account"))
 
 
 AOI = Annotated[
@@ -300,7 +303,7 @@ def prepare_aoi(aoi: Any, *, max_area_km2: float, files_dir: Path | None = None,
 
     if isinstance(aoi, ProjectAOI):
         raise EnviroDataError("invalid_input",
-                              "project AOIs are not available in this version (they need an account; M2)",
+                              "project AOIs are not available here (they are resolved with an account first)",
                               hint="use a geojson, bbox, point, line or file AOI")
 
     if isinstance(aoi, BboxAOI):
