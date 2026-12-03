@@ -648,7 +648,7 @@ Resources are read-only and public. Safety does not depend on the client reading
 
 ## 5. Public tools (no login; M1a/M1b)
 
-There are 10 public tools. All are read-only (`readOnlyHint=true`, `openWorldHint=true`). Full specifications are in section 9.1.
+There are 10 public tools. None changes anything on the site. Nine are annotated read-only (`readOnlyHint=true`, `openWorldHint=true`). `download_layer` has `readOnlyHint=false`, `destructiveHint=false` and `idempotentHint=false`, because save mode writes a new local file (it never overwrites one); clients that honour annotations ask before running it. Full specifications are in section 9.1.
 
 | Tool | Milestone | Purpose | Main backend |
 |---|---|---|---|
@@ -1573,7 +1573,7 @@ Choices made during implementation that differ from, or go beyond, the earlier t
 | `render_map` | Extent cap 1,000,000 km² (not the query cap); 5% padding; extent widening for extremely thin AOIs; 4 MiB image byte cap with palette reduction; legends cropped to 1,024 px; GetMap failures fail the call, legend failures do not; hidden tables refused; `aoi.method` = `"extent"`. Images are appended as `ImageContent` after the text and are not counted in the character budget. |
 | Save mode | Quota shared across local processes and counting every attempt that sends the request (stricter than "per process"). Download directory resolved once at start and created lazily (0700). Only the request up to the headers is retried. Accepted Content-Type aliases; magic bytes always required. One output schema for both modes. |
 | Response bodies | Ordinary responses are read as a stream with a decoded size cap (64 MB; WMS 32 MB) before parsing (section 10.1). |
-| Annotations | `download_layer` keeps `readOnlyHint=true`, as section 5 says for all public tools: it never changes server state. Save mode does write a local file, so whether `readOnlyHint=false` would be more honest for clients is an open question. |
+| Annotations | `download_layer` is annotated `readOnlyHint=false`, `destructiveHint=false`, `idempotentHint=false` (user decision, 2026-12-03): save mode writes a local file. The other public tools stay `readOnlyHint=true`. |
 | Dependencies | Pillow is a runtime dependency; pyogrio is the optional `[files]` extra. |
 
 **Known open items**

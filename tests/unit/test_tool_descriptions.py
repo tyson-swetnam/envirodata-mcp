@@ -88,3 +88,16 @@ async def test_download_layer_save_mode_available(settings):
     out = dl.output_schema["properties"]
     assert {"url", "path", "bytes", "sha256", "content_type", "provenance_sidecar", "caveat", "meta"} <= set(out)
     assert set(dl.output_schema.get("required", [])) <= {"layer", "format", "mode", "note", "meta"}
+
+
+async def test_annotations_download_layer_is_not_read_only(settings):
+    # Save mode writes a local file, so clients that honour annotations should ask first.
+    server = build_server(settings)
+    async with Client(server) as c:
+        tools = {t.name: t for t in (await c.list_tools()).tools}
+    dl = tools["download_layer"].annotations
+    assert dl.read_only_hint is False and dl.destructive_hint is False and dl.idempotent_hint is False
+    assert dl.open_world_hint is True
+    for name in PUBLIC_TOOL_NAMES:
+        if name != "download_layer":
+            assert tools[name].annotations.read_only_hint is True, name

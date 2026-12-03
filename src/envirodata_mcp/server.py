@@ -47,6 +47,10 @@ from .tools import render_map as RM
 from .tools.common import AppState, error_result, run_tool, validation_error
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=True, destructive_hint=False)
+# download_layer mode="save" writes a new local file (never overwriting one), so it is not read-only:
+# clients that honour annotations will ask before running it.
+LOCAL_WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False,
+                              open_world_hint=True)
 
 PUBLIC_TOOL_NAMES = (
     "search_layers", "get_layer_info", "query_features", "get_field_values", "identify_point",
@@ -321,7 +325,7 @@ def build_server(settings: Settings, state: AppState | None = None, **state_kwar
             st, call, query=query, limit=limit, feature_class=feature_class, progress=_progress_fn(ctx)),
             row_paths=(("results",),))
 
-    @mcp.tool(name="download_layer", description=DESC["download_layer"], annotations=READ_ONLY)
+    @mcp.tool(name="download_layer", description=DESC["download_layer"], annotations=LOCAL_WRITE)
     async def download_layer(
         layer: LayerRef,
         format: Literal["geojson", "gpkg", "kml", "shp"] = "geojson",
