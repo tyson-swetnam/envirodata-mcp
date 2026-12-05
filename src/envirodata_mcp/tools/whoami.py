@@ -1,5 +1,8 @@
 """``whoami`` (design §6, §9.2): account status, tiers and flag sources. Always registered.
 
+``tiers.writes`` is true only when the tier-A write tools are registered (``ENVIRODATA_ENABLE_WRITES=1``
+and an account is configured, testing mode off) and the account tools have not been turned off.
+
 It never returns the username or the email: only ``user_id`` and ``roles`` from the cached login
 response. ``check=true`` probes the session live (``GET /explore/api/user-projects``), logging in
 lazily first if needed. Every text field is static, code-owned text.
@@ -33,14 +36,22 @@ NOTE_NOT_LOGGED_IN = (
     "check=true)."
 )
 NOTE_LOGGED_IN = "Logged in to EnviroData-NM."
-NOTE_WRITES_NOT_SHIPPED = (
-    "ENVIRODATA_ENABLE_WRITES is set, but the write tools are not available in this version of the server."
+NOTE_WRITES_NEED_ACCOUNT = (
+    "ENVIRODATA_ENABLE_WRITES is set, but the write tools need an EnviroData-NM account (and testing mode off), "
+    "so they are not registered."
+)
+NOTE_WRITES_ON = (
+    "Write tools are enabled: generate_report, get_report_job, save_map_view, delete_saved_map and "
+    "update_project_metadata are available (tiers.writes is true). Each one first returns a preview "
+    "and a confirmation token; confirm only after the "
+    "user has seen the preview and explicitly approved it."
 )
 
 
 class WhoamiTiers(BaseModel):
     account: bool = Field(description="the authenticated read-only tools are registered and usable")
-    writes: bool = Field(description="tier-A write tools (not available in this version)")
+    writes: bool = Field(description="tier-A write tools (registered only when ENVIRODATA_ENABLE_WRITES=1 and an "
+                                     "account is configured)")
     project_writes: bool = Field(description="tier-B project writes (not shipped in v1)")
 
 
@@ -95,8 +106,13 @@ async def whoami_impl(state: AppState, call: CallContext, *, check: bool = False
         notes.append(NOTE_LOGGED_IN)
     else:
         notes.append(NOTE_NOT_LOGGED_IN)
-    if settings.enable_writes:
-        notes.append(NOTE_WRITES_NOT_SHIPPED)
+    # tiers.writes reflects registration (design §2.5 Gate 1): the flag and an account (M3).
+    writes = bool(state.writes_enabled and session is not None and not session.disabled)
+    if state.writes_enabled:
+        if writes:
+            notes.append(NOTE_WRITES_ON)
+    elif settings.enable_writes:
+        notes.append(NOTE_WRITES_NEED_ACCOUNT)
 
     sources = dict(settings.flag_sources)
     sources["credentials"] = _credentials_source(settings.credentials_source)
@@ -109,8 +125,7 @@ async def whoami_impl(state: AppState, call: CallContext, *, check: bool = False
         roles=list(session.roles) if logged_in and session is not None else [],
         tiers=WhoamiTiers(
             account=bool(session is not None and not session.disabled),
-            # M2: no write tool is registered, whatever ENVIRODATA_ENABLE_WRITES says.
-            writes=False,
+            writes=writes,
             project_writes=False,
         ),
         flag_sources=sources,

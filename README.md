@@ -8,12 +8,13 @@ screen the New Mexico environmental map layers of
   features, images or files are cached or mirrored; only layer metadata is held in memory.
 - **Polite client.** About 1 request per second, shared by every local server process, a request budget per
   tool call, retries only for safe requests, and a descriptive User-Agent.
-- **Read-only on the site.** This version covers milestones **M1a, M1b and M2**: the 10 public tools listed below
-  (M1a's nine core tools plus `render_map`, with geometry output, multi-part and file AOIs and save-mode downloads
-  added in M1b), `whoami`, and, with an EnviroData-NM account configured, five read-only account tools (M2). No
-  account is needed for the public tools, and nothing is ever written to the site. The only local writes are
-  `download_layer(mode="save")` and `download_project_file`, which write into `ENVIRODATA_DOWNLOAD_DIR`, and only
-  when explicitly asked.
+- **Read-only on the site by default.** This version covers milestones **M1a, M1b, M2 and M3**: the 10 public tools
+  listed below (M1a's nine core tools plus `render_map`, with geometry output, multi-part and file AOIs and save-mode
+  downloads added in M1b), `whoami`, and, with an EnviroData-NM account configured, five read-only account tools
+  (M2). No account is needed for the public tools. Nothing is written to the site unless you opt in to the
+  [write tools](#write-tools-opt-in) (M3) with `ENVIRODATA_ENABLE_WRITES=1`; with the flag off the same tools
+  are registered as in M2. The only local writes are `download_layer(mode="save")`, `download_project_file` and report
+  PDFs, which write into `ENVIRODATA_DOWNLOAD_DIR`, and only when explicitly asked.
 
 The design is in [`docs/mcp-design.md`](docs/mcp-design.md); site facts are in
 [`docs/evaluation.md`](docs/evaluation.md) and [`docs/evaluation-authenticated.md`](docs/evaluation-authenticated.md).
@@ -100,16 +101,21 @@ Every flag is read **only from the process environment** (the client's `env` blo
 | `ENVIRODATA_LOG_LEVEL` | `INFO` | Our own loggers only; httpx/httpcore are always WARNING. |
 | `ENVIRODATA_ENV_FILE` | unset | Absolute path to a credentials file (see `.env.example`); mode 0600, owned by you. Only `ENVIRODATA_USERNAME`/`ENVIRODATA_PASSWORD` are read. Turns on the account tools (see [Account tools](#account-tools-m2)). |
 | `ENVIRODATA_TESTING` / `ENVIRODATA_BASE_URL` | `0` / unset | Testing mode: point the client at another **https** origin. Credentials are never loaded in testing mode. |
+| `ENVIRODATA_ENABLE_WRITES` | `0` | `1` registers the tier-A [write tools](#write-tools-opt-in) (needs an account; testing mode off). |
+| `ENVIRODATA_ALLOW_DELETE_ANY_SAVED_MAP` | `0` | `1` lets `delete_saved_map` delete any of your saved maps, not only those created by this server process. |
+| `ENVIRODATA_MAX_REPORT_AOI_KM2` | `1000` | Largest AOI accepted by `generate_report`. |
+| `ENVIRODATA_AUDIT_LOG` | unset | Absolute path of an optional append-only JSONL audit log of write calls (see [Write tools](#write-tools-opt-in)). |
 
-Reserved for later milestones: `ENVIRODATA_ENABLE_WRITES`, `ENVIRODATA_ENABLE_PROJECT_WRITES`,
-`ENVIRODATA_ALLOW_*`, `ENVIRODATA_MAX_REPORT_AOI_KM2`, `ENVIRODATA_AUDIT_LOG`. When write tools arrive, keep them on
-"ask every time" in your client; never auto-allow them.
+Reserved, not shipped in this version: `ENVIRODATA_ENABLE_PROJECT_WRITES` and
+`ENVIRODATA_ALLOW_UNELICITED_PROJECT_WRITES` (tier B: creating projects, revising their AOI, attaching reports).
+Setting them registers nothing.
 
 ## Tools
 
-All tools are read-only on the site (`openWorldHint`) and return structured output; the only local writes are
-`download_layer` with `mode="save"` and `download_project_file`, into `ENVIRODATA_DOWNLOAD_DIR` (these two are not
-marked `readOnlyHint`, so clients that honour annotations ask first). Coordinates are always **lon,lat**.
+Unless the [write tools](#write-tools-opt-in) are enabled, all tools are read-only on the site (`openWorldHint`)
+and return structured output; the only local writes are `download_layer` with `mode="save"` and
+`download_project_file`, into `ENVIRODATA_DOWNLOAD_DIR` (these two are not marked `readOnlyHint`, so clients that
+honour annotations ask first). Coordinates are always **lon,lat**.
 
 | Tool | Purpose |
 |---|---|
@@ -144,8 +150,8 @@ unstyled, and pixels cannot tell which. The server's own legend images (`include
 
 With an EnviroData-NM account configured, five more tools are registered. They are **read-only toward the site**:
 they log in (`POST /auth/login`, lazily, on the first account call), send only GETs, and log out on shutdown
-(`POST /auth/logout`). Nothing is created, changed or deleted on the site; the write tools of later milestones are
-not part of this version whatever the flags say.
+(`POST /auth/logout`). Nothing is created, changed or deleted on the site by these tools; see
+[Write tools](#write-tools-opt-in) for the opt-in tools that do.
 
 | Tool | Purpose |
 |---|---|
@@ -161,9 +167,9 @@ accept a project AOI, `{"type": "project", "project_id": N}`: the AOI of the pro
 with your account (one extra request); the layer queries themselves stay anonymous. `get_saved_map` retries a
 share link once with your account if the site redirects the anonymous request to its login page.
 
-The account shapes are inferred from the site's JavaScript (the test account has no projects or saved maps), so
-list items that cannot be read are skipped and counted in `skipped_items`, with a warning, rather than failing the
-call. Project file links are accepted only under the narrow interim rule described in the design (§3.1, row 21);
+The project shapes are inferred from the site's JavaScript (the test account has no projects); the saved-map and
+own-template shapes have been observed. List items that cannot be read are skipped and counted in `skipped_items`,
+with a warning, rather than failing the call. Project file links are accepted only under the narrow interim rule described in the design (§3.1, row 21);
 a link outside it gives `unsafe_url` and nothing is downloaded.
 
 **Credentials.** No tool accepts credentials and there is no login tool. Put `ENVIRODATA_USERNAME` and
@@ -192,6 +198,67 @@ row without a success, for example while the site is down), the account tools st
 so the account cannot be locked out. Logging in, re-logging in after an expired session and the session check
 count toward the calling tool's request budget and appear in `meta.requests`.
 
+### Write tools (opt-in)
+
+With `ENVIRODATA_ENABLE_WRITES=1` in the client's `env` block **and** an account configured (testing mode off), five
+more tools are registered (M3, tier A). Without the flag they are not listed at all; every other tool keeps the
+same description and schema whether the flag is on or off. The stderr startup block says `tier writes: on: tier-A write tools
+registered` when they are on (or `off: needs an account` when the flag is set without one), a `write options` line
+says whether delete-any-saved-map and the audit log are on (never the log's path), and `whoami` lists the tiers.
+
+| Tool | What it does |
+|---|---|
+| `save_map_view` | Saves a map view (visible layers, center or bbox, zoom, basemap) to your account and returns its id, uuid and a share link. The view stores the web map's full layer state (unselected layers hidden). **Share links are public**: anyone with the link can open it. |
+| `delete_saved_map` | Permanently deletes a saved map; its share link stops working for everyone. By default only maps saved by `save_map_view` in this server process can be deleted; `ENVIRODATA_ALLOW_DELETE_ANY_SAVED_MAP=1` allows any of your saved maps (the preview then shows the map's id, name and creation date). |
+| `update_project_metadata` | **Experimental.** Changes the title and/or description of a project you can edit; the preview shows the current and new values, so it can be undone by editing again. The area and outputs are never changed. |
+| `generate_report` | **Experimental.** Starts a PDF report job on the site, from a report template (`template_id` from `list_report_templates`) or as a quick report over 1–20 layers, for an AOI of at most `ENVIRODATA_MAX_REPORT_AOI_KM2`. A report job cannot be deleted. It waits up to `wait_s` (default 300 s) with progress updates and saves the PDF into `ENVIRODATA_DOWNLOAD_DIR` with a provenance sidecar; if the job is still running it returns its `job_id`. Once the job exists, a failure to follow it or save its PDF is reported next to the job (`poll_error`, `download_error`), not as an error, so the job is followed rather than started again. |
+| `get_report_job` | Follows a job started by `generate_report` in this server process (read-only on the site) and saves its PDF when done. Other job ids are refused; the job list is in memory and a restart forgets it. |
+
+"Experimental" means the request and response shapes have not yet been observed on the live site (they follow the
+site's page code): the report-job capture was not run and the test account has no project. These tools say so in
+their descriptions, in `meta.warnings` and with `experimental: true` in their results, and they fail closed on an
+answer they cannot read (`outcome_unknown` once the change may have happened, otherwise `upstream_error`) rather
+than guessing. The saved-map shapes were observed live (2026-12-03).
+
+**Two-phase confirmation.** Every tool that changes the site works in two steps:
+
+1. Call it without `confirm`: nothing is changed. The result is a `preview` (a fixed-format description of the
+   action, whether it can be undone, the request, its effects and the values, with any user or site text only in
+   quotes) and a `confirmation_token`.
+2. Show the preview to the user. Only after they explicitly approve, call the tool again with the same arguments,
+   `confirm=true` and the token.
+
+Tokens are single-use, expire after 10 minutes and are bound (HMAC-SHA256, with a per-process key) to the tool, its
+arguments and the exact request that will be sent; if anything changed in between, the token is refused with
+`confirmation_invalid` and a new preview is needed. **Elicitation:** when the MCP client declares it (form mode), the
+server also asks the user directly (a yes/no prompt showing the preview) before the change: as a mid-call request, or,
+on protocol 2026-07-28 and later, as an input request that the client answers by retrying the call. Declining or
+dismissing it returns `confirmation_required` and uses the token up; a prompt that fails in transit returns
+`confirmation_unavailable` and the token stays valid. A client that declares elicitation over a connection that
+cannot carry the prompt gets `confirmation_unavailable`; the server does not skip a prompt the client said it can
+show. Clients that do not declare elicitation rely on the token and the model asking for approval.
+
+**Keep the write tools on "ask every time"** in your client's permission settings; never auto-allow them. The
+confirmation protects against mistakes, not against a client that approves on its own.
+
+**No automatic retries.** A state-changing request is sent at most once (the only exception: if the site answers
+the write itself with a redirect to its login page, the server logs in again and sends it once more; nothing was
+changed in that case). A timeout or an unclear answer is `outcome_unknown` with a fixed hint saying what to check
+(for example `list_saved_maps`) before trying again, with a new preview and approval. If no connection could be made,
+the error says that nothing was sent.
+
+**Quotas.** At most 1 report job running and 5 started per hour (per server process). Report PDFs count toward the
+10 saves per hour shared with `download_layer` and `download_project_file`. Write calls also count toward the
+per-call request budget.
+
+**Audit log.** `ENVIRODATA_AUDIT_LOG=/absolute/path/audit.jsonl` appends one JSON line per write request that was
+sent (or may have been): time, tool, endpoint template (never a filled-in path), the resulting ids (map id and
+uuid, job id, project id) and the outcome. It never contains geometry, data rows, names, titles, descriptions,
+previews, usernames, emails, cookies or credentials. The file is created with mode 0600 and never truncated.
+
+Not shipped: tier-B project writes (`create_project`, `revise_project_aoi`, `attach_report_to_project`) are not
+part of this version whatever the flags say.
+
 Resources: `envirodata://catalog/layers`, `envirodata://catalog/groups`, `envirodata://layer/{id_or_name}`,
 `envirodata://site/terms`, `envirodata://site/about`, `envirodata://guide/querying`.
 
@@ -207,6 +274,14 @@ Resources: `envirodata://catalog/layers`, `envirodata://catalog/groups`, `enviro
   tests/live/test_live_account.py` runs the M2 account check (about 12 read-only requests and a 61 s pause
   between the two logins): login, re-login, the account tools, logout, and a scan of every tool result and of
   stderr for the username, email addresses and the session cookie.
+- `ENVIRODATA_LIVE=1 ENVIRODATA_LIVE_AUTH=1 ENVIRODATA_LIVE_WRITES=1 ENVIRODATA_ENV_FILE=/absolute/path/to/envirodata.env
+  uv run pytest -m live tests/live/test_live_writes.py` runs the M3 saved-map round trip **against your account**
+  (about 18 requests, 9 of them the public catalog build): it saves a temporary map named
+  `mcp-live-test (temporary)` (preview, then confirm), reads it through an anonymous server, finds it in
+  `list_saved_maps`, deletes it (preview, then confirm) and checks that it is gone, with the same PII scan. It turns
+  the write tier on in its own settings only. If anything fails after the map was saved, it deletes the map in
+  cleanup; if even that fails, it says so and you should delete the map on the projects page. No report job, project
+  update or template is touched.
 
 ## Catalog script
 

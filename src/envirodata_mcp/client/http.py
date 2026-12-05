@@ -63,6 +63,11 @@ BODY_CAPS = {
 }
 
 
+# A state-changing request that provably never left (design §10.2): nothing changed on the site.
+WRITE_NOT_SENT_HINT = (
+    "nothing was sent to the site, so nothing changed; to try again, request a new preview and the user's approval"
+)
+
 # The connection pool (design §3.1 "Transport"): at most 2 connections per process, shared by the
 # anonymous and the authenticated client.
 POOL_LIMITS = httpx.Limits(max_connections=2, max_keepalive_connections=2)
@@ -476,8 +481,8 @@ class EnviroDataClient:
         return await with_retries(attempt, safe=safe, sleep=self._sleep)
 
     async def send_once(self, req: httpx.Request, *, template: str, keep_cookies: bool = False,
-                        before_send: Callable[[], None] | None = None) -> httpx.Response:
-        """Send a request built by the caller exactly once (login and logout, design §3.2).
+                        before_send: Callable[[], None] | None = None, write: bool = False) -> httpx.Response:
+        """Send a request built by the caller exactly once (login, logout and M3 writes, design §3.2).
 
         The request's method and path must match ``template`` on the allowlist and its origin must
         be this client's origin. The same budget, throttle and logging apply as for
@@ -488,6 +493,11 @@ class EnviroDataClient:
         ``before_send`` runs after the budget and throttle checks, just before the request goes
         out (the login spacing is stamped there). ``keep_cookies`` keeps the ``Set-Cookie``
         headers on the returned response (the login response, for ``set_session_cookies``).
+
+        ``write=True`` (state-changing requests, design §2.5, §10.2): only a failure that proves the
+        request never left (no connection could be made, or none was free in the pool) is
+        ``unavailable`` / ``timeout``; every other transport failure (a read or write timeout, a
+        connection dropped after sending) is ``outcome_unknown``, because the site may have acted.
         """
         method = req.method.upper()
         match = self.check(method, req.url.raw_path.decode("ascii").split("?")[0])
@@ -508,13 +518,31 @@ class EnviroDataClient:
             finally:
                 with anyio.CancelScope(shield=True):
                     await resp.aclose()
+        except (httpx.ConnectTimeout, httpx.PoolTimeout):
+            self._log(method, template, "timeout", t0)
+            raise EnviroDataError(
+                "timeout", "the site did not answer in time", endpoint_template=template, retryable=True,
+                hint=WRITE_NOT_SENT_HINT if write else None,
+            ) from None
+        except httpx.ConnectError:
+            self._log(method, template, "connection-error", t0)
+            raise EnviroDataError(
+                "unavailable", "could not connect to the site", endpoint_template=template, retryable=True,
+                hint=WRITE_NOT_SENT_HINT if write else None,
+            ) from None
         except httpx.TimeoutException:
             self._log(method, template, "timeout", t0)
+            if write:
+                raise EnviroDataError("outcome_unknown", "the site did not answer in time",
+                                      endpoint_template=template) from None
             raise EnviroDataError(
                 "timeout", "the site did not answer in time", endpoint_template=template, retryable=True
             ) from None
         except httpx.TransportError:
             self._log(method, template, "connection-error", t0)
+            if write:
+                raise EnviroDataError("outcome_unknown", "the connection to the site broke before it answered",
+                                      endpoint_template=template) from None
             raise EnviroDataError(
                 "unavailable", "could not connect to the site", endpoint_template=template, retryable=True
             ) from None

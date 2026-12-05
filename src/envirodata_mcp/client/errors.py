@@ -242,7 +242,7 @@ def normalize(
         try:
             parsed_json = json.loads(body)
             json_ok = True
-        except ValueError:
+        except (ValueError, RecursionError):  # RecursionError: deeply nested JSON
             json_ok = False
 
     if status >= 400:

@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from mcp_types import CallToolResult, ImageContent, TextContent
+from mcp_types import CallToolResult, ImageContent, InputRequiredResult, TextContent
 from pydantic import BaseModel, ValidationError
 
 from ..catalog.fields import FieldCache
@@ -18,10 +18,12 @@ from ..client.errors import EnviroDataError
 from ..client.http import EnviroDataClient
 from ..client.session import SessionManager
 from ..config import Settings
+from ..safety.audit import AuditLog
 from ..safety.budget import Path, enforce_result_budget, serialize
+from ..safety.confirm import ApprovalPending, Approver, ConfirmationManager, ContextApprover
 from ..safety.files import DownloadDir
 from ..safety.provenance import CallContext
-from ..safety.quotas import SaveQuota
+from ..safety.quotas import ReportJobQuota, SaveQuota
 from ..safety.sanitize import sanitize_text
 
 log = logging.getLogger("envirodata_mcp.tools")
@@ -43,6 +45,27 @@ class AppState:
     # The authenticated session (design §3.2): present only when credentials are configured and
     # testing mode is off. It has its own client and cookie jar; ``client`` above stays anonymous.
     session: SessionManager | None = None
+    # M3 write tools (design §2.5): confirmation tokens (random per-process HMAC key), the
+    # per-process report-job quota, the optional audit log (created on first use), and the
+    # factory that turns a request context into an elicitation approver (injectable for tests).
+    confirmations: ConfirmationManager = field(default_factory=ConfirmationManager)
+    report_jobs: ReportJobQuota = field(default_factory=ReportJobQuota)
+    audit: AuditLog | None = None
+    approver_factory: Callable[[Any], Approver] = ContextApprover
+
+    @property
+    def writes_enabled(self) -> bool:
+        """Tier-A write tools are registered: ``ENVIRODATA_ENABLE_WRITES=1`` and an account is
+        configured (testing mode off), so the session's allowlist includes the ``writes`` rows."""
+        return self.session is not None and self.session.writes_enabled
+
+    def get_audit(self) -> AuditLog:
+        if self.audit is None:
+            self.audit = AuditLog(self.settings.audit_log)
+        return self.audit
+
+    def approver(self, ctx: Any) -> Approver:
+        return self.approver_factory(ctx)
 
     def require_session(self) -> SessionManager:
         """The session for an account tool, or ``auth_required`` / ``auth_failed`` before any I/O."""
@@ -147,8 +170,11 @@ async def run_tool(
     feature_paths: tuple[Path, ...] = (),
     finalize: Callable[[dict[str, Any]], None] | None = None,
     images: list[ImageContent] | None = None,
-) -> CallToolResult:
+) -> CallToolResult | InputRequiredResult:
     """Run one tool call inside its own request budget and build the result envelope.
+
+    A write tool's approval question on the 2026-07-28 protocol (``ApprovalPending``) is returned
+    as its ``InputRequiredResult``: the client asks the user and retries the call.
 
     ``images`` is a list the tool implementation fills (render_map); on success its items are
     appended to the result content after the text and are not counted against the character
@@ -159,6 +185,9 @@ async def run_tool(
     try:
         with budget_scope(budget):
             result = await impl(call)
+    except ApprovalPending as pending:
+        log.info("tool %s: waiting for the user's approval (input required)", name)
+        return pending.result
     except EnviroDataError as err:
         log.info("tool %s failed: %s", name, err.code)
         return error_result(err)

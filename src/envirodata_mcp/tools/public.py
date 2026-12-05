@@ -1265,6 +1265,7 @@ async def get_saved_map_impl(
                                      opacity=op, in_catalog=rec is not None))
         if rec:
             call.add_provenance(rec, SAVED_MAP)
+    # by-uuid returns {name, state} (observed, eval-auth §10); the name is user-written text (§2.4).
     untrusted = None
     if isinstance(payload.get("name"), str):
         untrusted = {"name": sanitize_text(payload["name"], CAP_NAME) or ""}

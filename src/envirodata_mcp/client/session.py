@@ -1,4 +1,4 @@
-"""Session manager for the authenticated read-only tools (design §3.2, M2).
+"""Session manager for the authenticated tools (design §3.2; M2 reads, M3 writes).
 
 **Identity separation.** The session manager owns a *second* :class:`EnviroDataClient` with its own
 httpx client and cookie jar. Public tools keep using the anonymous client, whose jar is emptied
@@ -7,7 +7,18 @@ share the same throttle object (and therefore the cross-process ``throttle.lock`
 allowlist, the per-call request budget, the retry policy and the error normalizer.
 
 **Allowlist tiers.** The authenticated client enables ``public``, ``session`` (login/logout) and
-``account`` (rows 15-21). The ``writes`` rows (22-28) stay off in M2 whatever the flags say.
+``account`` (rows 15-21). The ``writes`` rows (22-28) are enabled only when
+``ENVIRODATA_ENABLE_WRITES=1`` and an account is configured (``Settings.tiers()["writes"]``, M3).
+
+**Writes** (design §2.5, §3.2, §10.2). A state-changing request goes out only through
+:meth:`SessionManager.send_write`, and only inside :func:`write_permit` (the confirm branch of a
+write tool, after its confirmation token was consumed). It is sent **once**: no retry policy, no
+probe-and-retry. The single exception is a 302 to ``/auth/login`` answering the write itself: the
+site rejected it before the handler ran, so the session logs in again and the write is sent once
+more. A failure after the request may have left (a read timeout, a dropped connection, a 5xx, a
+redirect elsewhere, HTML or non-JSON where JSON was expected) is ``outcome_unknown``. A 401/403
+runs the session-loss probe (a GET) to tell ``session_expired`` from ``forbidden``, and the write is
+never repeated. :meth:`request` refuses every method other than GET.
 
 **Lazy login.** The first authenticated request takes an ``asyncio.Lock`` and sends
 ``POST /auth/login`` with JSON ``{username, password}``. The request is built here, against the
@@ -77,9 +88,12 @@ import logging
 import math
 import re
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 import anyio
 import httpx
@@ -87,7 +101,8 @@ import httpx
 from .. import PRODUCTION_ORIGIN
 from ..config import Settings
 from ..safety.pii import PiiScrubber, redact_emails
-from .errors import EnviroDataError, Expect
+from ..safety.sanitize import CAP_MESSAGE, sanitize_text
+from .errors import EnviroDataError, Expect, normalize
 from .http import CONNECT_TIMEOUT_S, LOGIN_READ_TIMEOUT_S, EnviroDataClient, StreamedResponse, login_url
 from .throttle import NullThrottle, Throttle
 
@@ -106,8 +121,10 @@ MAX_LOGIN_FAILURES = 3
 # Any kind of failed attempt (timeouts, 5xx, 429, cancelled, ...): see the module docstring.
 MAX_LOGIN_ATTEMPTS_WITHOUT_SUCCESS = 5
 LOGOUT_TIMEOUT_S = 10.0
-# M2: login/logout and the account GETs. The "writes" rows (22-28) are never enabled here.
+# M2: login/logout and the account GETs.
 ACCOUNT_TIERS = frozenset({"public", "session", "account"})
+# M3: plus the "writes" rows (22-28), only with ENVIRODATA_ENABLE_WRITES=1 and an account.
+WRITE_TIERS = ACCOUNT_TIERS | {"writes"}
 _ROLE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
 MAX_ROLES = 10
 
@@ -142,6 +159,60 @@ def _is_login_redirect(err: EnviroDataError) -> bool:
         300 <= err.http_status < 400
 
 
+def session_tiers(settings: Settings) -> frozenset[str]:
+    """The allowlist tiers of the authenticated client: ``writes`` only when the flag is on and an
+    account is configured (testing mode off), design §2.5 Gate 1."""
+    return WRITE_TIERS if settings.tiers()["writes"] else ACCOUNT_TIERS
+
+
+@dataclass(frozen=True)
+class WriteResponse:
+    """A 2xx answer to a state-changing request: the status and the PII-scrubbed JSON body
+    (``None`` when the body was empty)."""
+
+    status: int
+    body: Any
+    template: str
+
+
+class _WritePermit:
+    __slots__ = ("used",)
+
+    def __init__(self) -> None:
+        self.used = False
+
+
+_WRITE_PERMIT: ContextVar[_WritePermit | None] = ContextVar("envirodata_write_permit", default=None)
+
+
+@contextmanager
+def write_permit() -> Iterator[None]:
+    """Allow exactly one :meth:`SessionManager.send_write` in this block (and this task).
+
+    Only the confirm branch of the write-tool runner opens it, after the confirmation token was
+    consumed; a preview, or any other code path, cannot send a state-changing request.
+    """
+    token = _WRITE_PERMIT.set(_WritePermit())
+    try:
+        yield
+    finally:
+        _WRITE_PERMIT.reset(token)
+
+
+def _is_login_location(resp: httpx.Response) -> bool:
+    if not 300 <= resp.status_code < 400:
+        return False
+    loc = resp.headers.get("location", "")
+    try:
+        return urlsplit(loc).path.startswith("/auth/login")
+    except ValueError:
+        return False
+
+
+def _write_content_type(resp: httpx.Response) -> str:
+    return (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+
+
 def _possible_session_loss(err: EnviroDataError) -> bool:
     return bool(err.details.get("possible_session_loss"))
 
@@ -162,7 +233,7 @@ def _login_failure(resp: httpx.Response) -> tuple[str, bool]:
     if status in (400, 403):
         try:
             body = json.loads(resp.content or b"")
-        except ValueError:
+        except (ValueError, RecursionError):  # RecursionError: deeply nested JSON
             body = None
         if isinstance(body, dict):
             return "auth_failed", True
@@ -182,7 +253,7 @@ def _parse_login(resp: httpx.Response) -> tuple[Any, list[str], str | None] | No
         return None
     try:
         body = json.loads(resp.content or b"")
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: deeply nested JSON
         return None
     if not isinstance(body, dict) or body.get("status") != "success":
         return None
@@ -219,7 +290,7 @@ class SessionManager:
             raise ValueError("the session manager needs credentials and testing mode off")
         self.settings = settings
         self.client = EnviroDataClient(
-            settings, transport=transport, throttle=throttle, sleep=sleep, enabled_tiers=ACCOUNT_TIERS,
+            settings, transport=transport, throttle=throttle, sleep=sleep, enabled_tiers=session_tiers(settings),
             known_table=known_table, authenticated=True,
         )
         self.scrubber = scrubber or PiiScrubber()
@@ -243,6 +314,11 @@ class SessionManager:
     @property
     def logged_in(self) -> bool:
         return self._logged_in
+
+    @property
+    def writes_enabled(self) -> bool:
+        """The allowlist's ``writes`` rows are enabled (flag on and an account configured)."""
+        return "writes" in self.client.enabled_tiers
 
     @property
     def disabled(self) -> bool:
@@ -459,8 +535,14 @@ class SessionManager:
         json_body: Any = None,
         expect: Expect = "json",
     ) -> Any:
-        """An authenticated request. JSON results are PII-scrubbed before they are returned; errors
-        leave with ``server_message`` email-redacted and without the internal session-loss flag."""
+        """An authenticated **read**. JSON results are PII-scrubbed before they are returned; errors
+        leave with ``server_message`` email-redacted and without the internal session-loss flag.
+
+        Any other method is refused before any I/O: state-changing requests go only through
+        :meth:`send_write` (design §2.5)."""
+        if method.upper() != "GET":
+            raise EnviroDataError("forbidden_by_policy",
+                                  "state-changing requests are sent only by a confirmed write tool")
         try:
             result = await self._request(method, path, params=params, json_body=json_body, expect=expect)
         except EnviroDataError as err:
@@ -481,7 +563,7 @@ class SessionManager:
         except EnviroDataError as err:
             if _is_login_redirect(err):
                 # The request's own response was a 302 to login: it was rejected before the
-                # handler ran, so one re-login and one retry are safe (reads, and M3 writes).
+                # handler ran, so one re-login and one retry are safe (writes: see send_write).
                 await self._relogin(gen)
             elif _possible_session_loss(err):
                 if not await self._probe_lost():
@@ -558,6 +640,106 @@ class SessionManager:
             return await self._open_stream(outer, path, params, kwargs, self._generation, retry=False)
         await outer.enter_async_context(attempt)
         return resp
+
+    # -- writes (M3) ---------------------------------------------------------------------------
+    async def send_write(self, method: str, path: str, *, json_body: Any = None) -> WriteResponse:
+        """Send one state-changing request (design §2.5, §3.2, §10.2); never retried.
+
+        Needs an open :func:`write_permit` (used up by this call) and an enabled ``writes`` row.
+        Returns the 2xx status and the PII-scrubbed JSON body. Errors:
+
+        - before anything was sent (login failed, budget, allowlist, no connection): the normal codes;
+        - a 302 to the login page on the write itself: one re-login and one resend; a second one is
+          ``session_expired``;
+        - 401/403: the session-loss probe decides between ``session_expired`` and ``forbidden``; the
+          write is not repeated;
+        - other 4xx: the normalized code (``bad_request``, ``not_found``, ...); 429 is ``unavailable``;
+        - anything where the site may have acted (timeouts after sending, a broken connection,
+          5xx, another redirect, a 2xx that is not JSON): ``outcome_unknown``.
+        """
+        method = method.upper()
+        if method == "GET":
+            raise EnviroDataError("forbidden_by_policy", "send_write is for state-changing requests only")
+        match = self.client.check(method, path)
+        if match.entry.tier != "writes":
+            raise EnviroDataError("forbidden_by_policy", "request is not a permitted write")
+        permit = _WRITE_PERMIT.get()
+        if permit is None or permit.used:
+            raise EnviroDataError("forbidden_by_policy",
+                                  "a state-changing request needs a confirmed write tool call")
+        permit.used = True
+        try:
+            return await self._send_write(method, path, json_body, match.template)
+        except EnviroDataError as err:
+            raise _public_error(err) from None
+
+    async def _write_attempt(self, method: str, path: str, json_body: Any, template: str) -> httpx.Response:
+        req = self.client.http.build_request(method, path, json=json_body)
+        try:
+            return await self.client.send_once(req, template=template, write=True)
+        finally:
+            del req
+
+    async def _send_write(self, method: str, path: str, json_body: Any, template: str) -> WriteResponse:
+        await self.ensure_login()
+        gen = self._generation
+        resp = await self._write_attempt(method, path, json_body, template)
+        if _is_login_location(resp):
+            # Rejected by login_required before the handler ran (§3.2): log in again, send once more.
+            del resp
+            await self._relogin(gen)
+            gen = self._generation
+            resp = await self._write_attempt(method, path, json_body, template)
+            if _is_login_location(resp):
+                await self._invalidate(gen)
+                raise EnviroDataError(
+                    "session_expired", "the EnviroData-NM session expired again after a re-login; nothing was "
+                    "changed", http_status=resp.status_code, endpoint_template=template,
+                    hint="request a new preview in a minute and ask the user to approve it again",
+                )
+        return await self._classify_write(resp, template, gen)
+
+    async def _classify_write(self, resp: httpx.Response, template: str, gen: int) -> WriteResponse:
+        status = resp.status_code
+        common: dict[str, Any] = {"http_status": status, "endpoint_template": template}
+        if 300 <= status < 400:
+            raise EnviroDataError("outcome_unknown", "the site answered the write with an unexpected redirect",
+                                  **common)
+        if 200 <= status < 300:
+            raw = resp.content or b""
+            if status == 204 or not raw.strip():
+                return WriteResponse(status, None, template)
+            ct = _write_content_type(resp)
+            if ct in ("text/html", "application/xhtml+xml") or raw.lstrip()[:1] not in (b"{", b"["):
+                raise EnviroDataError("outcome_unknown", "the site's answer to the write is not JSON", **common)
+            try:
+                body = json.loads(raw)
+            except (ValueError, RecursionError):  # RecursionError: deeply nested JSON
+                raise EnviroDataError("outcome_unknown", "the site's answer to the write could not be read",
+                                      **common) from None
+            return WriteResponse(status, self.scrubber.scrub(body), template)
+        if status >= 500:
+            raise EnviroDataError("outcome_unknown", f"the site returned HTTP {status} for the write", **common)
+        if status == 429:
+            raise EnviroDataError("unavailable", "the site rate-limited the write; nothing was changed",
+                                  retryable=True, **common)
+        if status in (401, 403):
+            if await self._probe_lost():
+                await self._invalidate(gen)
+                raise EnviroDataError(
+                    "session_expired", "the EnviroData-NM session was lost; the write was not sent again",
+                    hint="request a new preview and ask the user to approve it again", **common)
+            smsg = None
+            try:
+                parsed = json.loads(resp.content or b"")
+                if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
+                    smsg = sanitize_text(parsed["error"], CAP_MESSAGE)
+            except (ValueError, RecursionError):  # RecursionError: deeply nested JSON
+                pass
+            raise EnviroDataError("forbidden", "the site refused this change", server_message=smsg, **common)
+        # Other 4xx: the request was rejected (bad_request, not_found, method_not_allowed, ...).
+        normalize(resp, expect="json", endpoint_template=template, authenticated_route=False, has_session=True)
+        raise EnviroDataError("upstream_error", f"the site returned HTTP {status}", **common)
 
     # -- shutdown ------------------------------------------------------------------------------
     async def logout(self) -> None:

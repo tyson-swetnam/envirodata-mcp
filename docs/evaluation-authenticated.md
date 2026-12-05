@@ -567,3 +567,35 @@ These were captured in a second logged-in session: one login, 17 GETs, one logou
 The second login took 10.2 s, another instance of the intermittent stalls, so login needs a generous timeout.
 
 **Updates to §8.1:** Q5 is answered for GET only (non-owned templates return 404). Q6 is partly answered: the error shapes are known, but the job id format is not. Q12 is answered: there is no accept-terms endpoint, and admin pages redirect non-admins to `/`. Still open: the session lifetime, the shared-project list, the `download_url` pattern, the section-editor API, the job id format and status values, and the server-side limits.
+
+## 10. Approved state-changing captures (observed 2026-12-03)
+
+The user approved two captures, run one at a time with cleanup: **#19 (saved map)** and **T1 (draft report template)**. The quick report (#17), the template report (#18) and the test project (#20) were **not** run. There were 19 requests, one per second, with no redirects followed. Usernames, emails and cookies were not recorded. Both test objects were deleted, and the lists were checked afterwards: the saved-map list and the own-template list are `[]` again.
+
+**Saved map (#19)**
+
+| Step | Request | Result |
+|---|---|---|
+| Create | `POST /projects/api/saved-maps` `{name, state}`, with `state = {version:1, center_4326, zoom, basemap:"topo", layers:[140 × {id, visible, opacity}]}` | **201** `{success:true, saved_map:{id, uuid, name, description:"", created_by:<user id>, created_at, updated_at}, uuid, share_url}`. `share_url` uses **`http://`**, e.g. `http://envirodata-nm.unm.edu/explore/?map=<uuid>`. Timestamps are ISO-8601 with microseconds and `+00:00`. |
+| List | `GET /projects/api/saved-maps` | 200, a JSON array of `{id, uuid, name, description, created_by, created_at, updated_at, share_url}` (the same `http://` share URL). |
+| By uuid, **no cookie** | `GET /projects/api/saved-maps/by-uuid/{uuid}` | **200** `{name, state}`. **Share links are public**: anyone with the uuid can read the map's name and state. The state round-trips exactly (center, zoom, basemap, 140 layers, visible ids). |
+| By uuid, with session | same | 200, byte-identical. |
+| Delete | `DELETE /projects/api/saved-maps/{id}` | **200** `{success:true}` |
+| After delete | list; by-uuid without a cookie | `[]`; **404** `{"error":"Saved map not found"}` |
+
+**Draft report template (T1)**
+
+| Step | Request | Result |
+|---|---|---|
+| Create | `POST /projects/api/reports` `{name, description, status:"draft"}` | **201** `{success:true, report:{id, name, description, status:"draft", created_by:<user id>, created_at, updated_at, creator_username, section_count:0}}` |
+| Own list | `GET /projects/api/reports` | 200, a JSON **array** of the same item shape. Each item includes **`creator_username`**, which the PII scrubber must handle. |
+| Explore list | `GET /explore/api/reports` | **The draft is not listed**; only template 4 is. Presumably only `active` templates appear (§4.4). |
+| Get | `GET /projects/api/reports/{id}` | 200 `{id, name, description, status, created_by, created_at, updated_at, creator_username, sections:[], groups:[]}` |
+| Edit page | `GET /projects/reports/{id}/edit` | 200 HTML (144 KB). Its scripts build API paths dynamically under `/projects/api`. The section API is still unknown. |
+| Delete | `DELETE /projects/api/reports/{id}` | **200** `{success:true}`. The own list is `[]` again afterwards. |
+
+**Consequences for the MCP server**
+- `get_saved_map` can return the map's `name` (user-written, so under `untrusted_text`). `list_saved_maps` items have `created_at` and a server `share_url`; the local `https://` link stays authoritative.
+- `save_map_view` and `delete_saved_map`: success is 201 or 200 **and** `success:true`. The id and uuid come from `saved_map`.
+- The PII scrubber must treat `creator_username`, and any other `*_username` key, as an identity key.
+- `list_report_templates(scope="own")`: the item shape is now observed, and it includes `status` and `section_count`.

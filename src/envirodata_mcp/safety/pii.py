@@ -6,12 +6,16 @@ any tool sees it (defense in depth; public attribute rows are data and are never
 - **Drop** keys named ``email`` (also ``*_email`` / ``email*``), ``phone*``, ``fax*``,
   ``address*``, ``zip_code``, ``first_name`` and ``last_name`` (case-insensitive, at any depth).
 - **Replace** the values of identity keys (``username``, ``owner``, ``user``, ``organization``,
-  ``submitted_by``, ``created_by``, ``uploaded_by``) with stable per-process placeholders
+  ``submitted_by``, ``created_by``, ``uploaded_by``, ``updated_by``, ``modified_by``, ``deleted_by``,
+  ``creator``, and every ``*_username`` / ``username_*`` / ``user_name`` / ``*_user_name`` key such as
+  the observed ``creator_username`` of report templates, eval-auth §10) with stable per-process placeholders
   ``[user-1]``, ``[user-2]``, ... The current user, recognised by user id or by the salted hash
   of the username, becomes ``you``. An identity value that is an object such as
   ``{"id": 7, "username": "...", "email": "..."}`` is replaced as a whole. ``organization``
   values get their own ``[org-N]`` placeholders (organisation ids and user ids are different
   number spaces, so an organisation is never mistaken for "you").
+  A name key and its id key in the same object (``creator_username`` next to ``created_by``, see
+  ``LINKED_IDENTITY_KEYS``) describe one person and share one placeholder.
 - **Redact** every email-shaped substring left anywhere (values and keys) to ``[redacted-email]``.
 
 Usernames are never stored in clear: the placeholder table is keyed by a salted SHA-256 (the
@@ -34,13 +38,32 @@ DROP_EXACT = frozenset({"email", "zip_code", "first_name", "last_name"})
 DROP_PREFIXES = ("phone", "fax", "address", "email")
 DROP_SUFFIXES = ("_email",)
 IDENTITY_KEYS = frozenset(
-    {"username", "owner", "user", "organization", "submitted_by", "created_by", "uploaded_by"}
+    {"username", "owner", "user", "organization", "submitted_by", "created_by", "uploaded_by",
+     "updated_by", "modified_by", "deleted_by", "creator", "user_name"}
 )
+# Key shapes equivalent to ``username`` (observed: ``creator_username`` on report templates).
+IDENTITY_PREFIXES = ("username_",)
+IDENTITY_SUFFIXES = ("_username", "_user_name")
+# A name key and the id key describing the same person in one object: their values are combined
+# into one identity, so both get the same placeholder (eval-auth §10: template items carry
+# ``created_by: <user id>`` and ``creator_username``).
+LINKED_IDENTITY_KEYS = {
+    "creator_username": "created_by",
+    "owner_username": "owner",
+    "uploader_username": "uploaded_by",
+    "submitter_username": "submitted_by",
+    "updater_username": "updated_by",
+}
 MAX_DEPTH = 64
 
 
 def redact_emails(text: str) -> str:
     return EMAIL_RE.sub(REDACTED_EMAIL, text) if "@" in text else text
+
+
+def is_identity_key(key: str) -> bool:
+    k = key.lower()
+    return k in IDENTITY_KEYS or k.startswith(IDENTITY_PREFIXES) or k.endswith(IDENTITY_SUFFIXES)
 
 
 def _drop_key(key: str) -> bool:
@@ -129,17 +152,30 @@ class PiiScrubber:
             return [self.scrub(v, _depth + 1) for v in obj]
         if isinstance(obj, dict):
             out: dict[str, Any] = {}
+            linked = _linked_identities(obj)
             for key, value in obj.items():
                 k = key if isinstance(key, str) else str(key)
                 if _drop_key(k):
                     continue
-                if k.lower() in IDENTITY_KEYS:
+                if is_identity_key(k):
                     ns = "org" if k.lower() == "organization" else "user"
-                    out[redact_emails(k)] = self.identity(value, ns)
+                    out[redact_emails(k)] = self.identity(linked.get(k.lower(), value), ns)
                 else:
                     out[redact_emails(k)] = self.scrub(value, _depth + 1)
             return out
         return obj
+
+
+def _linked_identities(obj: dict[Any, Any]) -> dict[str, Any]:
+    """Combined identity objects for linked name/id key pairs present in ``obj`` (lower-cased keys)."""
+    lower = {k.lower(): v for k, v in obj.items() if isinstance(k, str)}
+    out: dict[str, Any] = {}
+    for name_key, id_key in LINKED_IDENTITY_KEYS.items():
+        name, uid = lower.get(name_key), lower.get(id_key)
+        if isinstance(name, str) and name.strip() and _is_id(uid):
+            combined = {"id": uid, "username": name}
+            out[name_key] = out[id_key] = combined
+    return out
 
 
 def _is_id(value: Any) -> bool:

@@ -622,10 +622,12 @@ def test_tool_schemas_static_across_configurations(env, router):
     # A tool is either registered with its full schema or not at all (design §2.4): the account
     # tools appear only with credentials; every tool present in both has the identical schema.
     da, db = {t.name: t.model_dump() for t in ta}, {t.name: t.model_dump() for t in tb}
-    from envirodata_mcp.server import ACCOUNT_TOOL_NAMES
+    from envirodata_mcp.server import ACCOUNT_TOOL_NAMES, WRITE_TOOL_NAMES
 
     extra = set(db) - set(da)
     assert {"list_projects", "get_project", "list_report_templates", "list_saved_maps"} <= extra
-    assert extra <= set(ACCOUNT_TOOL_NAMES)
+    # M3: ENVIRODATA_ENABLE_WRITES=1 with an account also registers the tier-A write tools.
+    assert set(WRITE_TOOL_NAMES) <= extra
+    assert extra <= set(ACCOUNT_TOOL_NAMES) | set(WRITE_TOOL_NAMES)
     assert set(da) <= set(db)
     assert all(da[n] == db[n] for n in da)

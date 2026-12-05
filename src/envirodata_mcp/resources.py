@@ -151,6 +151,22 @@ user-written and are returned under `untrusted_text`; other people appear only a
 placeholders and you as `you`, and email addresses are redacted. The project list may leave out
 projects shared with you.
 
+**Write tools** (only when the server was started with `ENVIRODATA_ENABLE_WRITES=1` and an account;
+`whoami` shows whether the writes tier is on; otherwise they are not listed at all):
+`save_map_view`, `delete_saved_map`, `update_project_metadata` (experimental), `generate_report`
+(experimental) and `get_report_job`. Every tool that changes the site works in two steps: call it
+without `confirm` to get a `preview` and a single-use `confirmation_token` (valid 10 minutes; nothing
+is changed); show the preview to the user; call it again with the same arguments, `confirm=true` and the
+token only after the user explicitly approves. If the arguments or the outgoing request change in
+between, the token is refused (`confirmation_invalid`) and a new preview is needed. When the client
+supports it, the server also asks the user directly before the change. A write is never retried
+automatically: `outcome_unknown` means the change may or may not have happened, and its `hint` says
+what to check (for example `list_saved_maps`) before anything is tried again. `delete_saved_map` deletes
+only maps saved by `save_map_view` in this server process unless the server allows more. At most 1
+report job runs at a time and 5 start per hour; `get_report_job` follows only jobs started in this
+server process, and report PDFs are saved like other files (same quota, provenance sidecar). Saved-map
+share links are public: anyone with the link can open the map view.
+
 **Absence of evidence is not evidence of absence.** No records found means only that the layer has
 no record here; layers can be incomplete or out of date.
 

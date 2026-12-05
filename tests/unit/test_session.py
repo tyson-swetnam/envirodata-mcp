@@ -19,8 +19,10 @@ from envirodata_mcp.client.http import EnviroDataClient
 from envirodata_mcp.client.session import (
     ACCOUNT_TIERS,
     LOGIN_URL,
+    WRITE_TIERS,
     SessionManager,
     build_login_request,
+    write_permit,
 )
 from envirodata_mcp.client.throttle import NullThrottle
 from envirodata_mcp.config import load_settings
@@ -351,29 +353,40 @@ async def test_html_where_json_expected_probe_loss_relogs_in(session, router, cl
 
 
 async def test_non_read_after_probe_loss_is_not_repeated(session, router, clock):
-    # M2 enables no write row; widen the tiers on this test's client only, to check the §3.2 rule that
-    # a non-read is not repeated after a probe-confirmed session loss (M3 relies on it).
-    session.client.enabled_tiers = ACCOUNT_TIERS | {"writes"}
+    # Widen the tiers on this test's client only (M3 enables them with the flag): a write that gets a
+    # 403 runs the probe, and after a probe-confirmed loss it is not repeated (design §3.2).
+    session.client.enabled_tiers = WRITE_TIERS
     login = router.post(LOGIN).mock(return_value=login_ok())
     write = router.post(SAVED_MAPS).mock(return_value=httpx.Response(403, json={"error": "Forbidden"}))
     router.get(PROJECTS).mock(return_value=httpx.Response(302, headers=TO_LOGIN))
     await session.ensure_login()
     clock.advance(3600)
-    with pytest.raises(EnviroDataError) as ei:
-        await session.request("POST", "/projects/api/saved-maps", json_body={"name": "synthetic"})
+    with pytest.raises(EnviroDataError) as ei, write_permit():
+        await session.send_write("POST", "/projects/api/saved-maps", json_body={"name": "synthetic"})
     assert ei.value.code == "session_expired"
-    assert write.call_count == 1 and login.call_count == 2
+    assert write.call_count == 1 and login.call_count == 1  # cleared; the next call logs in lazily
+    assert not session.logged_in
 
 
 async def test_non_read_with_its_own_302_is_retried_once(session, router, clock):
-    session.client.enabled_tiers = ACCOUNT_TIERS | {"writes"}
+    session.client.enabled_tiers = WRITE_TIERS
     router.post(LOGIN).mock(return_value=login_ok())
     write = router.post(SAVED_MAPS).mock(side_effect=[httpx.Response(302, headers=TO_LOGIN),
                                                       httpx.Response(200, json={"id": 1})])
     await session.ensure_login()
     clock.advance(3600)
-    assert await session.request("POST", "/projects/api/saved-maps", json_body={}) == {"id": 1}
+    with write_permit():
+        resp = await session.send_write("POST", "/projects/api/saved-maps", json_body={})
+    assert resp.status == 200 and resp.body == {"id": 1}
     assert write.call_count == 2
+
+
+async def test_request_refuses_every_non_get(session, router):
+    session.client.enabled_tiers = WRITE_TIERS
+    for method in ("POST", "DELETE", "PATCH"):
+        with pytest.raises(EnviroDataError) as ei:
+            await session.request(method, "/projects/api/saved-maps")
+        assert ei.value.code == "forbidden_by_policy"
 
 
 def test_m2_session_never_sends_writes(session):
