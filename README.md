@@ -16,6 +16,9 @@ screen the New Mexico environmental map layers of
   are registered as in M2. The only local writes are `download_layer(mode="save")`, `download_project_file` and report
   PDFs, which write into `ENVIRODATA_DOWNLOAD_DIR`, and only when explicitly asked.
 
+**Documentation:** <https://tyson-swetnam.github.io/envirodata-mcp/> (sources in [`docs/`](docs/), built with
+MkDocs; see [Development](docs/about/development.md#documentation) to preview it locally).
+
 The design is in [`docs/mcp-design.md`](docs/mcp-design.md); site facts are in
 [`docs/evaluation.md`](docs/evaluation.md) and [`docs/evaluation-authenticated.md`](docs/evaluation-authenticated.md).
 
