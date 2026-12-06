@@ -20,3 +20,14 @@ For questions about the data, contact NHNM at [nhnm@unm.edu](mailto:nhnm@unm.edu
 owner named in each layer's description.
 
 `envirodata-mcp` is an independent client for the portal. It is not an official NHNM or UNM product.
+
+## License
+
+Copyright (c) 2026, The Regents of the University of New Mexico. Developed by the
+[Center for Advanced Research Computing (CARC)](https://carc.unm.edu/) at The University of New Mexico and
+individual contributors.
+
+The software is released under the
+[BSD 3-Clause license](https://github.com/tyson-swetnam/envirodata-mcp/blob/master/LICENSE). The license
+covers the software only: EnviroData-NM data accessed through it remain subject to the
+[EnviroData-NM Terms](data-terms.md) and belong to NHNM and its data partners.

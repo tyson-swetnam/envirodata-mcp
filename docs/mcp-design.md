@@ -1556,7 +1556,7 @@ The package is **not published to PyPI** until NHNM answers 13.2 #1. It is insta
 - The `.env` file must be owned by the user with mode 0600 (`chmod 600 .env`), or the server refuses it. It holds only `ENVIRODATA_USERNAME` and `ENVIRODATA_PASSWORD`; any other key in it is ignored.
 - Keep write tools on "ask every time" in the client.
 
-**Repository visibility.** The repository stays **private** until NHNM answers 13.2 #1 and #5. Independently of that, `.gitignore` lists:
+**Repository visibility.** The repository stays **private** until NHNM answers 13.2 #1 and #5. *(Update 2026-12-06: the owner made the repository public under the BSD 3-Clause license; it holds no site content. PyPI release and any shared deployment still wait for NHNM.)* Independently of that, `.gitignore` lists:
 - `.env`;
 - `docs/catalog/layers.json` (588 KB of descriptions and styles written by NHNM);
 - the auth capture output (`log.json` and saved pages);

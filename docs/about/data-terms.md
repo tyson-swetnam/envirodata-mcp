@@ -55,8 +55,12 @@ The caveat that comes with every data result:
 - **Saved files are for your own use.** The `<file>.provenance.json` sidecar records where each file came
   from and under which terms.
 
-## Publication status
+## Distribution
 
-Before any shared deployment or public package, NHNM is being asked whether a per-user proxy, a public
-repository or a published package is acceptable. Until then the package is not on PyPI, and each user runs
-their own copy of the server.
+The source code is public under the BSD 3-Clause license and contains no EnviroData-NM data: site content,
+captures and recorded responses are kept out of the repository. The package is not published to PyPI, and
+each user runs their own copy of the server. Before any shared or hosted deployment, NHNM is being asked
+whether that is acceptable under the Terms.
+
+The software license does not extend to the data. Data accessed through the server remain subject to the
+EnviroData-NM Terms.

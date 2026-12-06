@@ -8,7 +8,9 @@ version = "0.1.0"
 description = "Per-user MCP server (stdio) for the EnviroData-NM environmental map layers (NHNM/UNM). Live proxy; no data mirroring."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "Proprietary (private; not for publication)" }
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+# Not released to PyPI; this classifier makes PyPI refuse an accidental upload.
 classifiers = ["Private :: Do Not Upload"]
 dependencies = [
     # mcp 2.x: MCPServer (FastMCP was renamed), mcp.Client and the separate mcp-types package.
