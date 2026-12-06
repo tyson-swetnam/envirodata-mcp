@@ -35,15 +35,17 @@ is added. Please keep the caveat with any answer you share, do not redistribute 
 requests to the original data owner. For official project review use the NMDGF Environmental Review Tool
 (nmert.org).
 
-**Not for publication.** This package is not published to PyPI and the repository should stay private until
-NHNM answers whether a per-user proxy, a public repository or a package is acceptable (design §13.2).
+**Distribution.** The source code is public under the [BSD 3-Clause license](LICENSE); it contains no
+EnviroData-NM data (site content such as `docs/catalog/layers.json` is git-ignored). The package is not published
+to PyPI: each user installs it from this repository and runs their own copy. A shared or hosted deployment waits
+for NHNM's answer on whether that is acceptable under the Terms (design §13.2).
 
 ## Install
 
 Requires Python ≥ 3.11 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
-git clone <private-url> envirodata-mcp
+git clone https://github.com/tyson-swetnam/envirodata-mcp.git
 cd envirodata-mcp
 uv venv && uv pip install -e '.[dev]'
 uv run pytest -q          # unit tests (no network)
@@ -294,3 +296,12 @@ GETs at 1 req/s) with the same builder the server uses.
 ## Contact
 
 Questions about the data: NHNM, <nhnm@unm.edu>, or the original data owner named in each layer's description.
+
+## License
+
+Copyright (c) 2026, The Regents of the University of New Mexico. Developed by the Center for Advanced Research
+Computing (CARC) at The University of New Mexico and individual contributors. Released under the
+[BSD 3-Clause license](LICENSE).
+
+The license covers this software only. EnviroData-NM data accessed through it remain subject to the
+[EnviroData-NM Terms](https://envirodata-nm.unm.edu/terms) and belong to NHNM and its data partners.

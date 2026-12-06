@@ -7,8 +7,11 @@ repo_url: https://github.com/tyson-swetnam/envirodata-mcp
 repo_name: tyson-swetnam/envirodata-mcp
 edit_uri: edit/master/docs/
 copyright: >-
-  envirodata-mcp documentation. EnviroData-NM data belong to NHNM (UNM) and its data partners;
-  see the <a href="https://envirodata-nm.unm.edu/terms">EnviroData-NM Terms</a>.
+  Copyright &copy; 2026 The Regents of the University of New Mexico. Developed by
+  <a href="https://carc.unm.edu/">UNM CARC</a>. Software released under the
+  <a href="https://github.com/tyson-swetnam/envirodata-mcp/blob/master/LICENSE">BSD 3-Clause license</a>.
+  EnviroData-NM data belong to NHNM (UNM) and its data partners; see the
+  <a href="https://envirodata-nm.unm.edu/terms">EnviroData-NM Terms</a>.
 
 docs_dir: docs
 strict: true

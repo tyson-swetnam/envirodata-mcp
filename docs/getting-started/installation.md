@@ -13,7 +13,7 @@ The runtime dependencies are installed automatically: the `mcp` 2.x SDK, `httpx`
 
 ## Install from source
 
-The package is not published to PyPI. Clone the repository and install it in editable mode:
+The package is not published to PyPI. Clone the public repository and install it in editable mode:
 
 ```bash
 git clone https://github.com/tyson-swetnam/envirodata-mcp.git
@@ -28,11 +28,6 @@ Check the install by running the unit tests. They are fully mocked and never tou
 uv run pytest -q
 uv run ruff check
 ```
-
-!!! note "Repository access"
-
-    The repository is private while NHNM reviews whether a public repository is acceptable under the
-    EnviroData-NM Terms. If the clone fails, ask the maintainer for access.
 
 ## Optional extras
 
